@@ -295,10 +295,11 @@ class JobRow(QFrame):
     retry_requested = Signal(int)
     remove_requested = Signal(int)
 
-    def __init__(self, job_id: int, src: Path, parent=None):
+    def __init__(self, job_id: int, src: Path, vocals_only: bool = False, parent=None):
         super().__init__(parent)
         self.job_id = job_id
         self.src = src
+        self.vocals_only = vocals_only  # an already split track having its vocals taken out
         self.result = None
         self.setFrameShape(QFrame.Shape.NoFrame)
         self.setAutoFillBackground(False)
@@ -418,10 +419,11 @@ class JobRow(QFrame):
         self.result = result
         self.bar.hide()
         speed = result.audio_seconds / max(result.seconds, 0.01)
+        done = "Vocals removed" if self.vocals_only else "Done"
         if getattr(result, "cached", False):
-            txt = f"Done in {fmt_duration(result.seconds)} · used the remembered separation"
+            txt = f"{done} in {fmt_duration(result.seconds)} · used the remembered separation"
         else:
-            txt = f"Done in {fmt_duration(result.seconds)} · {speed:.1f}× faster than real time"
+            txt = f"{done} in {fmt_duration(result.seconds)} · {speed:.1f}× faster than real time"
         if notes:
             txt += f"\n{notes}"
         self.status.setText(txt)

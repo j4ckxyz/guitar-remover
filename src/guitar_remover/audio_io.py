@@ -83,7 +83,12 @@ def read_tags(path: str | os.PathLike) -> dict[str, str]:
 def write(path: Path, audio: np.ndarray, samplerate: int, fmt: str,
           tags: dict[str, str] | None = None) -> Path:
     """Write (channels, samples) float32 audio. Returns the final path."""
-    path = path.with_suffix(FORMATS[fmt][1])
+    ext = FORMATS[fmt][1]
+    # Only swap a real audio extension: the dot in "Mr. Brightside - Guitar" isn't one.
+    if path.suffix.lower() in AUDIO_EXTENSIONS:
+        path = path.with_suffix(ext)
+    else:
+        path = path.with_name(path.name + ext)
     path.parent.mkdir(parents=True, exist_ok=True)
     interleaved = np.ascontiguousarray(audio.T, dtype=np.float32)
     tmp = path.with_name(path.stem + ".part" + path.suffix)

@@ -28,8 +28,27 @@ QUALITY_PRESETS = [
 DEFAULT_QUALITY = 2
 
 
+BACKING_LABEL = "Backing Track"
+NO_VOCALS = " (no vocals)"
+
+
 def preset_cost(shifts: int, overlap: float) -> float:
     return max(1, shifts) / (1.0 - overlap)
+
+
+def is_backing_track(path: Path) -> bool:
+    """A backing track saved earlier, with the vocals still in it."""
+    return Path(path).stem.endswith(f" - {BACKING_LABEL}")
+
+
+def sibling(track: Path, label: str) -> Path | None:
+    """Another saved track of the same song: sibling(backing, "Guitar")."""
+    song = Path(track).stem.rsplit(" - ", 1)[0]
+    for ext in sorted({ext for _, ext in audio_io.FORMATS.values()}):
+        other = Path(track).with_name(f"{song} - {label}{ext}")
+        if other.is_file():
+            return other
+    return None
 
 
 @dataclass
@@ -40,6 +59,9 @@ class JobConfig:
     overlap: float = 0.25
     backing_method: str = "stems"  # "stems": sum of other stems, "residual": original - guitar
     also_remove: tuple[str, ...] = ()  # e.g. ("vocals",) for a karaoke-style backing track
+    # The song is a track that is already split: only take the vocals out of it and
+    # save the result next to it.
+    vocals_only: bool = False
     export_stems: bool = False
     fmt: str = "wav24"
     clip_mode: str = "shared_gain"  # "shared_gain" | "clamp" | "none"
@@ -50,7 +72,7 @@ class JobConfig:
 
 @dataclass
 class JobResult:
-    guitar: Path
+    guitar: Path | None  # None: vocals taken out of a track with no guitar track beside it
     backing: Path
     stems: list[Path]
     folder: Path
@@ -128,7 +150,7 @@ class Separator:
                     tmp.cleanup()
                     raise
             try:
-                target = cfg.target_stem
+                target = "vocals" if cfg.vocals_only else cfg.target_stem
                 if target == "auto":
                     target = "guitar" if "guitar" in sources else "other"
                 if target not in sources:
@@ -143,7 +165,10 @@ class Separator:
                 if cancel.is_set():
                     raise Cancelled()
                 progress("Saving…", -1)
-                paths = self._write_outputs(src, cfg, stems, mix_np, sr, target, notes)
+                if cfg.vocals_only:
+                    paths = self._write_no_vocals(src, cfg, stems, mix_np, sr, notes)
+                else:
+                    paths = self._write_outputs(src, cfg, stems, mix_np, sr, target, notes)
             finally:
                 del stems
                 tmp.cleanup()
@@ -216,18 +241,7 @@ class Separator:
         extra = {k: v.copy() for k, v in stems.items()} if cfg.export_stems else {}
 
         # Keep guitar + backing at matched levels so they still add up.
-        tracks = {"guitar": guitar, "backing": backing, **extra}
-        if cfg.clip_mode == "shared_gain" and cfg.fmt != "wav32f":
-            peak = max(float(np.abs(a).max()) for a in tracks.values())
-            if peak > 0.999:
-                gain = 0.999 / peak
-                for a in tracks.values():
-                    a *= gain
-                notes.append(f"Lowered volume by {-20 * math.log10(gain):.1f} dB "
-                             "to avoid clipping.")
-        elif cfg.clip_mode == "clamp":
-            for a in tracks.values():
-                np.clip(a, -1, 1, out=a)
+        _limit([guitar, backing, *extra.values()], cfg, notes)
 
         tags = audio_io.read_tags(src) if cfg.keep_tags else {}
         song = audio_io.safe_filename(src.stem)
@@ -252,6 +266,25 @@ class Separator:
                                      sr, cfg.fmt, tagged(name.title()))
                       for name, audio in extra.items()]
         return g_path, b_path, stem_paths, folder
+
+    def _write_no_vocals(self, src, cfg, stems, mix_np, sr, notes):
+        """For a track that is already split: the same track without its vocals,
+        saved next to it. Nothing else is rewritten, so the guitar track saved with
+        it (and the loops remembered for it) stay as they are."""
+        if cfg.backing_method == "residual":
+            backing = mix_np - stems["vocals"]
+        else:
+            backing = np.zeros_like(mix_np)
+            for name in list(stems):
+                if name != "vocals":
+                    backing += stems[name]
+        _limit([backing], cfg, notes)
+        tags = audio_io.read_tags(src) if cfg.keep_tags else {}
+        if "title" in tags:
+            tags["title"] += NO_VOCALS
+        name = audio_io.safe_filename(src.stem) + NO_VOCALS
+        b_path = audio_io.write(src.with_name(name), backing, sr, cfg.fmt, tags)
+        return sibling(src, "Guitar"), b_path, [], src.parent
 
     def _separate(self, model, mix, sources, cfg: JobConfig, plan: ResourcePlan,
                   device: str, progress: ProgressFn, cancel: threading.Event,
@@ -329,6 +362,21 @@ class Separator:
             if device != "cpu":
                 _empty_device_cache()
         return out
+
+
+def _limit(tracks: list[np.ndarray], cfg: JobConfig, notes: list[str]) -> None:
+    """Keep the tracks from clipping, in place, by the same amount for all of them."""
+    if cfg.clip_mode == "shared_gain" and cfg.fmt != "wav32f":
+        peak = max(float(np.abs(a).max()) for a in tracks)
+        if peak > 0.999:
+            gain = 0.999 / peak
+            for a in tracks:
+                a *= gain
+            notes.append(f"Lowered volume by {-20 * math.log10(gain):.1f} dB "
+                         "to avoid clipping.")
+    elif cfg.clip_mode == "clamp":
+        for a in tracks:
+            np.clip(a, -1, 1, out=a)
 
 
 def _empty_device_cache():

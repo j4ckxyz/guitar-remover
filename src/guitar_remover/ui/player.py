@@ -21,6 +21,7 @@ from ..analysis import Tempo, analyse, click_track
 from ..pitch import describe as describe_key
 from ..pitch import transpose
 from ..playback import PEAK_BLOCK, Player, Track, load_track
+from ..separator import BACKING_LABEL, NO_VOCALS, is_backing_track, sibling
 from ..songdata import SongData
 from .widgets import mix as mix_color
 from .widgets import secondary, small, theme_icon
@@ -474,6 +475,8 @@ class _Bridge(QObject):
 
 
 class PlayerWindow(QWidget):
+    vocals_requested = Signal(object)  # the backing track to swap for its other version
+
     def __init__(self, paths: list[tuple[str, Path]], title: str, parent=None):
         super().__init__(parent, Qt.WindowType.Window)
         self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
@@ -488,7 +491,7 @@ class PlayerWindow(QWidget):
         self._bridge.tempo_ready.connect(self._tempo_ready)
         self._bridge.transposed.connect(self._transposed)
         self.resize(1060, RULER_H + LANE_H * len(self.tracks) + 150)
-        self.setMinimumWidth(640)
+        self.setMinimumWidth(780)  # the top row, with its vocals button, just fits
 
         self.timeline = Timeline(self.player)
         self.timeline.seek_requested.connect(self._seek)
@@ -571,6 +574,11 @@ class PlayerWindow(QWidget):
                           "as a new file")
         export.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         export.clicked.connect(self.export_mix)
+        self.vocals_btn = QPushButton()
+        self.vocals_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.vocals_btn.clicked.connect(
+            lambda: self.vocals_requested.emit(self._swappable_backing()))
+        self.set_vocals_busy(False)
 
         transport = QHBoxLayout()
         transport.setContentsMargins(14, 8, 14, 8)
@@ -582,6 +590,8 @@ class PlayerWindow(QWidget):
         transport.addSpacing(14)
         transport.addWidget(self.loop_btn)
         transport.addStretch(1)
+        transport.addWidget(self.vocals_btn)
+        transport.addSpacing(10)
         for w in (zoom_out, zoom_fit, zoom_in):
             transport.addWidget(w)
         transport.addSpacing(10)
@@ -830,6 +840,34 @@ class PlayerWindow(QWidget):
         row.addWidget(self.transcribe_btn)
         row.addWidget(self.export_btn)
         return row
+
+    # vocals
+    def _swappable_backing(self) -> Path | None:
+        """The backing track, if it can be swapped for its version with or without
+        the vocals."""
+        for t in self.tracks:
+            if t.path and (is_backing_track(t.path) or (
+                    t.path.stem.endswith(f" - {BACKING_LABEL}{NO_VOCALS}")
+                    and sibling(t.path, BACKING_LABEL))):
+                return t.path
+        return None
+
+    def set_vocals_busy(self, busy: bool):
+        backing = self._swappable_backing()
+        self.vocals_btn.setVisible(backing is not None)
+        self.vocals_btn.setEnabled(not busy)
+        if busy:
+            self.vocals_btn.setText("Removing Vocals…")
+            self.vocals_btn.setToolTip("You can keep playing. The backing track without "
+                                       "vocals opens here when it is ready.")
+        elif backing and is_backing_track(backing):
+            self.vocals_btn.setText("Remove Vocals")
+            self.vocals_btn.setToolTip(
+                "Play along with a backing track that has no vocals either. The first "
+                "time, it takes about as long as splitting the song.")
+        else:
+            self.vocals_btn.setText("Bring Back Vocals")
+            self.vocals_btn.setToolTip("Go back to the backing track with the vocals in")
 
     # tempo
     def _tempo_ready(self, tempo: Tempo):

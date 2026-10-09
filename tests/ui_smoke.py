@@ -103,6 +103,31 @@ def tick():
         app.processEvents()
         pw.grab().save(str(out / f"{scheme}-5-player-loop.png"))
         pw.toggle()
+        # A song that is already split: the player takes the vocals out of its
+        # backing track, then swaps that in.
+        print("vocals button:", pw.vocals_btn.text(), flush=True)
+        pw.vocals_btn.click()
+        print("while working:", pw.vocals_btn.text(), pw.vocals_btn.isEnabled(), flush=True)
+        state["stage"] = 3.5
+    elif st == 3.5:
+        pw = next((w for w in win.players if w.isVisible()
+                   and any("no vocals" in t.name for t in w.tracks)), None)
+        if pw is not None:
+            r = list(win.rows.values())[-1]
+            print("removed:", r.title.text(), "|", r.status.text().replace("\n", " | "),
+                  flush=True)
+            print("player tracks:", [t.name for t in pw.tracks], "button:",
+                  pw.vocals_btn.text(), flush=True)
+            pw.master.setValue(0)
+            pw.resize(1000, 460)
+            app.processEvents()
+            pw.grab().save(str(out / f"{scheme}-6-player-no-vocals.png"))
+            pw.vocals_btn.click()  # and back again, which needs no processing
+            state["stage"] = 3.7
+    elif st == 3.7:
+        pw = next(w for w in win.players if w.isVisible())
+        print("brought back:", [t.name for t in pw.tracks], "button:", pw.vocals_btn.text(),
+              "players open:", sum(w.isVisible() for w in win.players), flush=True)
         pw.close()
         # "Save Again" must reuse the remembered separation, here with the vocals
         # ticked off on the main window as well.
@@ -117,7 +142,7 @@ def tick():
         if r.state in ("done", "failed", "cancelled"):
             print("save again:", r.state, r.status.text().replace("\n", " | "),
                   r.result.backing.name if r.result else "", flush=True)
-            shot("6-no-vocals")
+            shot("7-no-vocals")
             state["stage"] = 5
             QTimer.singleShot(300, win.close)
             QTimer.singleShot(1500, app.quit)

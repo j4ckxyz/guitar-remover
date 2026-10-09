@@ -51,7 +51,8 @@ cfg = separator.JobConfig(model_ref=model, shifts=shifts, overlap=overlap, outpu
                           fmt=extra.get("fmt", "wav24"),
                           backing_method=extra.get("method", "stems"),
                           export_stems=extra.get("stems") == "1",
-                          also_remove=tuple(filter(None, extra.get("remove", "").split(","))))
+                          also_remove=tuple(filter(None, extra.get("remove", "").split(","))),
+                          vocals_only=extra.get("only") == "vocals")
 sep = separator.Separator(Path(os.environ.get("MODELS_DIR", Path(__file__).parents[1] / ".models-cache")))
 last = [0.0, ""]
 

@@ -129,6 +129,10 @@ packaging/build_macos.sh                                  # or build_linux.sh / 
   disk-backed buffers (one per part). Anything that changes model output (model, shifts,
   overlap, window length) must be part of `stem_cache.make_key`; bump `CACHE_VERSION` if
   the stored format or engine maths change.
+- `JobConfig.vocals_only` is for a track that is already split (a saved backing track):
+  the vocals come out, the result is saved next to it as `… (no vocals)`, and no other
+  file is rewritten. Saved loops and tempo are keyed by the guitar file's content, so
+  never rewrite a guitar track the user already has.
 - Updater: release asset names and `SHA256SUMS.txt` are what `updater.py` looks for; keep
   them in sync with the release workflow. Test swaps locally by serving a fake release
   JSON and pointing `GR_UPDATE_API` at it (never test against real users' installs).

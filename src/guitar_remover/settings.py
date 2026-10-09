@@ -105,7 +105,7 @@ class Settings:
         shifts, overlap, *_ = QUALITY_PRESETS[self.get("quality")]
         return shifts, overlap
 
-    def job_config(self, src: Path) -> JobConfig:
+    def job_config(self, src: Path, vocals_only: bool = False) -> JobConfig:
         shifts, overlap = self.quality_params()
         out = src.parent if self.get("save_next_to_original") else self.output_dir
         return JobConfig(
@@ -115,6 +115,7 @@ class Settings:
             overlap=overlap,
             backing_method=self.get("backing_method"),
             also_remove=("vocals",) if self.get("remove_vocals") else (),
+            vocals_only=vocals_only,
             export_stems=self.get("export_stems"),
             fmt=self.get("format"),
             clip_mode=self.get("clip_mode"),

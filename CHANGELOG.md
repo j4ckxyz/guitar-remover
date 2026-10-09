@@ -4,6 +4,32 @@ Every push to `main` is a release. Add a section here for each new version (newe
 first), using [Semantic Versioning](https://semver.org). The release workflow publishes
 the matching section as the GitHub release notes.
 
+## [1.3.0] - 2026-10-09
+
+### Added
+
+- **Remove the vocals from songs you have already split.** There are three ways in:
+  - **Remove Vocals** in the player. It makes a backing track without the vocals, then
+    plays that instead. **Bring Back Vocals** swaps back.
+  - **File → Remove Vocals from Split Songs…**, to do several at once.
+  - Drop an existing backing track onto the window.
+
+  The new file is saved next to the one you have, as `… - Backing Track (no vocals)`.
+  Your guitar track, saved loops and tempo settings are left as they are. The first time
+  takes about as long as splitting the song.
+
+### Fixed
+
+- Songs with a full stop in their name (such as "Mr. Brightside") had both files saved
+  under the same cut-off name, so the backing track replaced the guitar track. They are
+  now named in full.
+- Opening the player for a song whose player is already open now shows the new tracks
+  when they differ, instead of the old window.
+
+### Changed
+
+- The player window can no longer be made narrower than its top row of buttons.
+
 ## [1.2.0] - 2026-10-09
 
 ### Added

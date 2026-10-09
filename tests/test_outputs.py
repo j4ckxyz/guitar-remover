@@ -9,7 +9,7 @@ import pytest
 import soundfile as sf
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
-from guitar_remover import separator  # noqa: E402
+from guitar_remover import audio_io, separator  # noqa: E402
 from guitar_remover.stem_cache import StemCache  # noqa: E402
 
 SR = 8000
@@ -100,3 +100,63 @@ def test_remembered_separation_gives_the_same_backing(tmp_path, parts):
     (_, backing, _, _), _ = write(tmp_path / "out", hit["stems"], also_remove=("vocals",))
     band = sum(parts[n] for n in ("drums", "bass", "other", "piano"))
     assert np.allclose(read(backing), band, atol=1e-4)  # 24-bit FLAC round trip
+
+
+# -- taking the vocals out of a track that is already split ------------------
+def split_song(tmp_path, parts, with_guitar=True) -> Path:
+    """The files an earlier split left behind. Returns the backing track."""
+    folder = tmp_path / "Mr. Song"
+    backing = sum(parts[n] for n in PARTS if n != "guitar")
+    if with_guitar:
+        audio_io.write(folder / "Mr. Song - Guitar", parts["guitar"], SR, "wav32f")
+    return audio_io.write(folder / "Mr. Song - Backing Track", backing, SR, "wav32f")
+
+
+def no_vocals(tmp_path, src, stems, **cfg):
+    cfg = separator.JobConfig(output_dir=tmp_path / "elsewhere", fmt="wav32f",
+                              keep_tags=False, vocals_only=True, **cfg)
+    return separator.Separator(tmp_path)._write_no_vocals(
+        src, cfg, stems, read(src), SR, [])
+
+
+def test_full_stop_in_the_name_is_not_an_extension(tmp_path, parts):
+    a = audio_io.write(tmp_path / "Mr. Song - Guitar", parts["guitar"], SR, "wav16")
+    b = audio_io.write(tmp_path / "Mr. Song - Backing Track", parts["bass"], SR, "wav16")
+    assert (a.name, b.name) == ("Mr. Song - Guitar.wav", "Mr. Song - Backing Track.wav")
+    assert audio_io.write(tmp_path / "My Mix.wav", parts["bass"], SR, "flac").name == "My Mix.flac"
+
+
+def test_backing_track_is_recognised(tmp_path, parts):
+    backing = split_song(tmp_path, parts)
+    assert separator.is_backing_track(backing)
+    assert not separator.is_backing_track(backing.with_name("Mr. Song - Guitar.wav"))
+    assert not separator.is_backing_track(
+        backing.with_name("Mr. Song - Backing Track (no vocals).wav"))
+    assert separator.sibling(backing, "Guitar").name == "Mr. Song - Guitar.wav"
+    assert separator.sibling(backing, "Backing Track (no vocals)") is None
+
+
+def test_vocals_taken_out_of_a_split_song(tmp_path, parts):
+    backing = split_song(tmp_path, parts)
+    before = {f: f.read_bytes() for f in backing.parent.iterdir()}
+    # What the model finds in a backing track: no guitar left, everything else.
+    found = dict(parts, guitar=np.zeros_like(parts["guitar"]))
+    guitar, out, extra, folder = no_vocals(tmp_path, backing, found)
+    assert out == backing.with_name("Mr. Song - Backing Track (no vocals).wav")
+    assert guitar == backing.with_name("Mr. Song - Guitar.wav") and folder == backing.parent
+    band = sum(parts[n] for n in ("drums", "bass", "other", "piano"))
+    assert np.allclose(read(out), band, atol=1e-6)
+    # The files that were already there are untouched, and nothing goes elsewhere.
+    assert all(f.read_bytes() == data for f, data in before.items())
+    assert sorted(f.name for f in tmp_path.rglob("*.wav")) == [
+        "Mr. Song - Backing Track (no vocals).wav", "Mr. Song - Backing Track.wav",
+        "Mr. Song - Guitar.wav"]
+
+
+def test_vocals_taken_out_by_subtracting(tmp_path, parts):
+    backing = split_song(tmp_path, parts, with_guitar=False)
+    found = dict(parts, guitar=np.zeros_like(parts["guitar"]))
+    guitar, out, _, _ = no_vocals(tmp_path, backing, found, backing_method="residual")
+    assert guitar is None
+    band = sum(parts[n] for n in ("drums", "bass", "other", "piano"))
+    assert np.allclose(read(out), band, atol=1e-5)

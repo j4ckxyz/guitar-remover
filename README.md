@@ -124,6 +124,12 @@ If it doesn't start, or there's no sound, install two small system libraries:
    another folder.
 5. When a song is ready, the **player** opens (you can turn this off in Settings).
 
+**Songs you have already split** don't need splitting again to lose their vocals. Open
+the song in the player and press **Remove Vocals**, choose
+**File → Remove Vocals from Split Songs…**, or drop an existing backing track onto the
+window. A `… - Backing Track (no vocals)` file is saved next to it, and the files you
+already have are left alone.
+
 ### The player
 
 A small Audacity-style practice window with the guitar and backing track shown as
@@ -142,6 +148,8 @@ waveforms.
 - **Saved loops**: **Save Loop…** remembers the selected section (named automatically,
   such as "Bars 28 to 31"). Saved loops appear above the ruler and in the Loops menu, and
   are kept with the song's tempo and key settings, even if you move or rename the files.
+- **Remove Vocals** swaps the backing track for one without the vocals, making it first
+  if it doesn't exist yet. **Bring Back Vocals** swaps back.
 - **Guitar to Tab…** writes out the guitar part as tab and MIDI (see below).
 - **Mute** or **Solo** each track, and set each track's **volume** (0 to 200%; double-click
   the slider to reset it). The waveforms redraw to match what you hear.
