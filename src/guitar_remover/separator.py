@@ -199,7 +199,10 @@ class Separator:
         return stems, mix_np, model.samplerate, sources, device, t_sep
 
     def _write_outputs(self, src, cfg, stems, mix_np, sr, target, notes):
-        removed = {target, *[s for s in cfg.also_remove if s in stems]}
+        # Parts are looked up by name and read once at most: remembered ones are
+        # decoded on every access, so a removed part is never decoded for the backing.
+        names = list(stems)
+        removed = {target, *[s for s in cfg.also_remove if s in names]}
         guitar = stems[target].copy()
         if cfg.backing_method == "residual":
             backing = mix_np - guitar
@@ -207,9 +210,9 @@ class Separator:
                 backing -= stems[s]
         else:
             backing = np.zeros_like(guitar)
-            for name, audio in stems.items():
+            for name in names:
                 if name not in removed:
-                    backing += audio
+                    backing += stems[name]
         extra = {k: v.copy() for k, v in stems.items()} if cfg.export_stems else {}
 
         # Keep guitar + backing at matched levels so they still add up.

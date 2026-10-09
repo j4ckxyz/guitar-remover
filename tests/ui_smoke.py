@@ -104,9 +104,11 @@ def tick():
         pw.grab().save(str(out / f"{scheme}-5-player-loop.png"))
         pw.toggle()
         pw.close()
-        # "Save Again" must reuse the remembered separation.
+        # "Save Again" must reuse the remembered separation, here with the vocals
+        # ticked off on the main window as well.
         s.set("format", "mp3")
         s.set("open_player_when_done", False)
+        win.no_vocals.click()
         first = list(win.rows.values())[0]
         first.again.click()
         state["stage"] = 4
@@ -114,7 +116,8 @@ def tick():
         r = list(win.rows.values())[-1]
         if r.state in ("done", "failed", "cancelled"):
             print("save again:", r.state, r.status.text().replace("\n", " | "),
-                  r.result.backing.suffix if r.result else "", flush=True)
+                  r.result.backing.name if r.result else "", flush=True)
+            shot("6-no-vocals")
             state["stage"] = 5
             QTimer.singleShot(300, win.close)
             QTimer.singleShot(1500, app.quit)

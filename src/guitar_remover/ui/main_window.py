@@ -7,9 +7,9 @@ from pathlib import Path
 
 from PySide6.QtCore import QEvent, QObject, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import QAction, QDesktopServices, QKeySequence, QPalette
-from PySide6.QtWidgets import (QApplication, QFileDialog, QHBoxLayout, QLabel, QMainWindow,
-                               QMessageBox, QPushButton, QScrollArea, QSizePolicy, QToolButton,
-                               QVBoxLayout, QWidget)
+from PySide6.QtWidgets import (QApplication, QCheckBox, QFileDialog, QHBoxLayout, QLabel,
+                               QMainWindow, QMessageBox, QPushButton, QScrollArea, QSizePolicy,
+                               QToolButton, QVBoxLayout, QWidget)
 
 from .. import APP_NAME, __version__, models
 from ..audio_io import AUDIO_EXTENSIONS
@@ -113,10 +113,7 @@ class MainWindow(QMainWindow):
         self.scroll.hide()
         root.addWidget(self.scroll, 1)
 
-        self.empty_hint = secondary(QLabel(
-            "Your songs are split into two files: the <b>guitar on its own</b> and a "
-            "<b>backing track</b> with everything else. Everything runs on this computer, "
-            "and nothing is uploaded."))
+        self.empty_hint = secondary(QLabel())
         self.empty_hint.setWordWrap(True)
         self.empty_hint.setAlignment(Qt.AlignmentFlag.AlignCenter)
         root.addWidget(self.empty_hint)
@@ -131,6 +128,15 @@ class MainWindow(QMainWindow):
         self.quality = StepSlider("Faster", "Better", len(QUALITY_PRESETS))
         self.quality.valueChanged.connect(self._quality_changed)
         root.addWidget(self.quality)
+
+        # Vocals come out of the same pass as the guitar, so this costs no extra time.
+        self.no_vocals = QCheckBox("Remove the vocals too")
+        self.no_vocals.setToolTip(
+            "Saves one backing track with both the guitar and the vocals taken out, so "
+            "you can play and sing along with the band.\nIt takes no longer, and applies "
+            "to songs you add from now on and to Save Again.")
+        self.no_vocals.toggled.connect(self._vocals_changed)
+        root.addWidget(self.no_vocals)
 
         # Output folder
         out_row = QHBoxLayout()
@@ -219,6 +225,7 @@ class MainWindow(QMainWindow):
     def _load_settings(self):
         self.quality.setValue(self.settings.get("quality"))
         self._quality_changed(self.quality.value())
+        self._refresh_vocals()
         self._refresh_output_label()
 
     # ------------------------------------------------------------ helpers
@@ -237,6 +244,21 @@ class MainWindow(QMainWindow):
             self.out_path.setText(text)
             self.out_path.setToolTip(str(path))
             self.out_open.setEnabled(True)
+
+    def _refresh_vocals(self):
+        on = self.settings.get("remove_vocals")
+        self.no_vocals.blockSignals(True)
+        self.no_vocals.setChecked(on)
+        self.no_vocals.blockSignals(False)
+        rest = "the guitar and the vocals taken out" if on else "everything else"
+        self.empty_hint.setText(
+            "Your songs are split into two files: the <b>guitar on its own</b> and a "
+            f"<b>backing track</b> with {rest}. Everything runs on this computer, "
+            "and nothing is uploaded.")
+
+    def _vocals_changed(self, on: bool):
+        self.settings.set("remove_vocals", on)
+        self._refresh_vocals()
 
     def _quality_changed(self, v: int):
         self.settings.set("quality", v)
@@ -401,6 +423,7 @@ class MainWindow(QMainWindow):
         dlg = SettingsDialog(self.settings, self.hardware, self)
         dlg.exec()
         self._refresh_output_label()
+        self._refresh_vocals()
         self._quality_changed(self.quality.value())
         if self.runner.separator is not None and dlg.models_deleted:
             self.runner.separator.unload()

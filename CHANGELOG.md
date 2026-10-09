@@ -4,6 +4,21 @@ Every push to `main` is a release. Add a section here for each new version (newe
 first), using [Semantic Versioning](https://semver.org). The release workflow publishes
 the matching section as the GitHub release notes.
 
+## [1.2.0] - 2026-10-09
+
+### Added
+
+- **Remove the vocals too**: a tick box on the main window, under the speed and quality
+  slider. With it on, the backing track is saved as one file with both the guitar and
+  the vocals taken out, so you can play and sing along with the rest of the band. It
+  takes no longer, because the vocals are found in the same pass as the guitar. The
+  same choice is still in Settings → General.
+
+### Changed
+
+- **Save Again** is quicker: parts that are left out of the backing track are no longer
+  loaded from the remembered separation.
+
 ## [1.1.0] - 2026-09-19
 
 ### Added

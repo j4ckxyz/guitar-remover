@@ -117,9 +117,12 @@ If it doesn't start, or there's no sound, install two small system libraries:
    FLAC, M4A, AAC, OGG, Opus, AIFF, WMA and the audio from video files all work.
 2. Choose **Faster ↔ Better** on the slider. The caption tells you how long a typical song
    takes on *your* computer, and the estimate improves as the app learns your machine's speed.
-3. Files are saved to `Downloads/Guitar Remover/<Song>/`. Click **Change…** to choose
+3. Tick **Remove the vocals too** if you want to sing as well as play. The backing track
+   is then one file with both the guitar and the vocals taken out, leaving the rest of
+   the band. It takes no longer, because the vocals are found in the same pass.
+4. Files are saved to `Downloads/Guitar Remover/<Song>/`. Click **Change…** to choose
    another folder.
-4. When a song is ready, the **player** opens (you can turn this off in Settings).
+5. When a song is ready, the **player** opens (you can turn this off in Settings).
 
 ### The player
 
@@ -201,7 +204,7 @@ Open with **⌘,** (macOS) or **Ctrl+,** (Windows and Linux).
 - **General**:
   - where to save, and whether each song gets its own folder
   - file format: WAV 16-bit, 24-bit or 32-bit float, FLAC, or MP3
-  - whether to remove the vocals too, for a full instrumental
+  - whether to remove the vocals too (the same choice as the tick box on the main window)
   - what happens when a song is done, and how updates are installed
 - **Performance**: a **Lighter ↔ Faster** slider, a GPU switch, and how much space
   remembered songs can use. This tab also shows exactly how the app will use your hardware.
