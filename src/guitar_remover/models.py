@@ -6,9 +6,11 @@ show real download progress and so the files live in a folder the user controls.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import shutil
+import tempfile
 import threading
 from dataclasses import dataclass
 from pathlib import Path
@@ -122,28 +124,39 @@ def download(models_dir: Path, ref: str,
 
     info = HfApi().model_info(repo_id, files_metadata=True)
     sizes = {s.rfilename: (s.size or 0) for s in info.siblings}
+    hashes = {s.rfilename: s.lfs.sha256 for s in info.siblings if s.lfs}
     yaml_name = f"{name}.yaml"
     if yaml_name not in sizes:
         raise RuntimeError(f"{repo_id} does not look like a Demucs model (no {yaml_name}).")
 
     def fetch(fname: str, done_before: int, total: int) -> int:
+        if fname not in sizes or Path(fname).name != fname:
+            raise RuntimeError(f"{repo_id} has no file called {fname}.")
         dest = target / fname
-        if dest.exists() and dest.stat().st_size == sizes.get(fname, -1):
+        if dest.exists() and dest.stat().st_size == sizes[fname]:
             return sizes[fname]
-        tmp = dest.with_suffix(dest.suffix + ".part")
-        got = 0
-        with httpx.stream("GET", hf_hub_url(repo_id, fname), follow_redirects=True,
-                          timeout=httpx.Timeout(30, read=120)) as r:
-            r.raise_for_status()
-            with open(tmp, "wb") as fh:
+        # Settings and a song can download the same model at once: never share a file.
+        fd, tmp = tempfile.mkstemp(prefix=fname, suffix=".part", dir=target)
+        got, digest = 0, hashlib.sha256()
+        try:
+            with os.fdopen(fd, "wb") as fh, httpx.stream(
+                    "GET", hf_hub_url(repo_id, fname), follow_redirects=True,
+                    timeout=httpx.Timeout(30, read=120)) as r:
+                r.raise_for_status()
                 for chunk in r.iter_bytes(1 << 20):
                     if cancel is not None and cancel.is_set():
                         raise Cancelled()
                     fh.write(chunk)
+                    digest.update(chunk)
                     got += len(chunk)
                     if progress:
                         progress(done_before + got, total)
-        os.replace(tmp, dest)
+            if fname in hashes and digest.hexdigest() != hashes[fname]:
+                raise RuntimeError("The model download was damaged. Please try again.")
+            os.replace(tmp, dest)
+        except BaseException:
+            Path(tmp).unlink(missing_ok=True)
+            raise
         return got
 
     fetch(yaml_name, 0, 0)

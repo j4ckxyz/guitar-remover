@@ -105,8 +105,8 @@ def _download(url: str, dest: Path, progress: Callable[[int, int], None] | None)
 
 def _verify(release: Release, name: str, path: Path) -> None:
     sums_url = release.assets.get("SHA256SUMS.txt")
-    if not sums_url:
-        return  # older releases had no checksum file
+    if not sums_url:  # every release since 1.1 has one
+        raise UpdateError("This release has no checksums, so it wasn't installed.")
     sums = path.parent / "SHA256SUMS.txt"
     _download(sums_url, sums, None)
     expected = {line.split()[1].lstrip("*"): line.split()[0]

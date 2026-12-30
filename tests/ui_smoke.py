@@ -34,6 +34,7 @@ s = Settings()
 s.reset()
 s.set("models_dir", os.environ.get("MODELS_DIR", ""))
 s.set("output_dir", str(out / "tracks"))
+s.set("update_mode", "off")
 s.set("quality", int(os.environ.get("QUALITY", "1")))
 win = MainWindow(s)
 win.show()
@@ -52,7 +53,7 @@ def tick():
     st = state["stage"]
     if st == 0 and win.hardware is not None:
         shot("1-empty")
-        dlg = SettingsDialog(s, win.hardware, win)
+        dlg = SettingsDialog(s, win.hardware, win, window=win)
         dlg.show()
         from PySide6.QtWidgets import QTabWidget
         tw = dlg.findChild(QTabWidget)
@@ -80,17 +81,20 @@ def tick():
         app.processEvents()
         pw.grab().save(str(out / f"{scheme}-4-player.png"))
         print("player tracks:", [t.name for t in pw.tracks], flush=True)
-        # Select 60-70 s, mute the guitar, turn backing to 80%, zoom in.
+        # Select a stretch in the middle, mute the guitar, turn backing to 80%, zoom in.
         sr = pw.player.samplerate
-        pw.timeline.selection = (60 * sr, 70 * sr)
+        a = int(pw.player.length * 0.4)
+        b = a + int(min(10 * sr, pw.player.length * 0.4))
+        pw.timeline.selection = (a, b)
         pw.timeline.selection_changed.emit(pw.timeline.selection)
         pw.loop_btn.setChecked(True)
         pw.headers[0].mute.setChecked(True)
         pw.headers[1].vol.setValue(80)
-        pw.timeline.zoom(3, pw.timeline.frame_to_x(65 * sr))
+        pw.timeline.zoom(3, pw.timeline.frame_to_x((a + b) // 2))
         # Play silently to exercise the real audio stream.
         pw.master.setValue(0)
-        pw.player.seek(int(68.5 * sr))
+        state["loop"] = (a / sr, b / sr)
+        pw.player.seek(b - int(0.5 * sr))
         pw.toggle()
         state["play_t"] = time.monotonic()
         state["stage"] = 3
@@ -98,8 +102,8 @@ def tick():
         pw = win.players[0]
         sr = pw.player.samplerate
         pos = pw.player.position / sr
-        print(f"playing={pw.player.playing} pos={pos:.2f}s (loop 60-70, started 68.5) "
-              f"err={pw.player.error}", flush=True)
+        print(f"playing={pw.player.playing} pos={pos:.2f}s (loop {state['loop'][0]:.2f} to "
+              f"{state['loop'][1]:.2f}, started 0.5 before its end) err={pw.player.error}", flush=True)
         app.processEvents()
         pw.grab().save(str(out / f"{scheme}-5-player-loop.png"))
         pw.toggle()

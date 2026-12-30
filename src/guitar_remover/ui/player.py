@@ -2,6 +2,7 @@
 playback, seeking, loop selection, per-track volume/mute/solo and mix export."""
 from __future__ import annotations
 
+import copy
 import sys
 from pathlib import Path
 
@@ -20,17 +21,25 @@ from .. import APP_NAME, audio_io
 from ..analysis import Tempo, analyse, click_track
 from ..pitch import describe as describe_key
 from ..pitch import transpose
-from ..playback import PEAK_BLOCK, Player, Track, load_track
+from ..playback import PEAK_BLOCK, Player, Track, load_track, mixdown, output_rate
 from ..separator import BACKING_LABEL, NO_VOCALS, is_backing_track, sibling
 from ..songdata import SongData
 from .widgets import mix as mix_color
-from .widgets import secondary, small, theme_icon
+from .widgets import PART_COLOURS, secondary, small, theme_icon
 
 LANE_H = 116  # preferred lane height; lanes stretch with the window
 MIN_LANE_H = 80
 RULER_H = 44  # top row: saved loops; bottom row: bars (or time)
 LOOP_ROW_H = 17
+CTRL = "⌘" if sys.platform == "darwin" else "Ctrl"
 TRACK_COLOURS = ["#f5793a", "#3a8ef5", "#2bb673", "#b35cf0", "#e84a6f", "#d9a400"]
+
+
+def lane_colours(names: list[str]) -> list[str]:
+    """Each part keeps its colour from the main window; anything else gets a spare one."""
+    known = [PART_COLOURS.get(n.lower()) for n in names]
+    spare = iter([c for c in TRACK_COLOURS[1:] + TRACK_COLOURS[:1] if c not in known])
+    return [c or next(spare, TRACK_COLOURS[0]) for c in known]
 
 
 def fmt_time(seconds: float, precise: bool = True) -> str:
@@ -52,6 +61,8 @@ class Timeline(QWidget):
         super().__init__(parent)
         self.player = player
         self.tracks = player.tracks
+        self.colours = lane_colours([t.name for t in self.tracks])
+        self.setAccessibleName("Waveforms")
         self.spp = 1.0  # samples per pixel, set by fit()
         self.offset = 0  # first visible sample
         self.selection: tuple[int, int] | None = None
@@ -244,7 +255,7 @@ class Timeline(QWidget):
             top = RULER_H + i * lane_h
             lane = QRectF(0, top + 1, w, lane_h - 2)
             p.fillRect(lane, mix_color(base, text, 0.03 if not dark else 0.05))
-            colour = QColor(TRACK_COLOURS[i % len(TRACK_COLOURS)])
+            colour = QColor(self.colours[i])
             silent = t.muted or (any_solo and not t.solo)
             if silent:
                 colour = mix_color(colour, window, 0.72)
@@ -401,23 +412,26 @@ class TrackHeader(QWidget):
 
     changed = Signal()
 
-    def __init__(self, track: Track, colour: str, parent=None):
+    def __init__(self, track: Track, colour: str, parent=None, key: str = ""):
         super().__init__(parent)
         self.track = track
         self.colour = QColor(colour)
         self.setMinimumHeight(MIN_LANE_H)
         self.setFixedWidth(210)
         name = QLabel(track.name)
+        name.setTextFormat(Qt.TextFormat.PlainText)
         f = name.font()
         f.setWeight(QFont.Weight.DemiBold)
         name.setFont(f)
         name.setToolTip(str(track.path or track.name))
         self.mute = QPushButton("Mute")
         self.mute.setCheckable(True)
-        self.mute.setToolTip("Silence this track")
+        self.mute.setAccessibleName(f"Mute {track.name}")
+        self.mute.setToolTip("Silence this track" + (f" ({key})" if key else ""))
         self.solo = QPushButton("Solo")
         self.solo.setCheckable(True)
-        self.solo.setToolTip("Hear only this track")
+        self.solo.setAccessibleName(f"Solo {track.name}")
+        self.solo.setToolTip("Hear only this track" + (f" ({CTRL}+{key})" if key else ""))
         for b in (self.mute, self.solo):
             b.setFocusPolicy(Qt.FocusPolicy.NoFocus)
             b.toggled.connect(self._apply)
@@ -471,7 +485,8 @@ class TrackHeader(QWidget):
 class _Bridge(QObject):
     """Carries results from worker threads back to the UI thread."""
     tempo_ready = Signal(object)
-    transposed = Signal(int, object)  # semitones, list of arrays
+    transposed = Signal(int, object)  # semitones, list of arrays or None if it failed
+    exported = Signal(str, str)  # file name, error message or ""
 
 
 class PlayerWindow(QWidget):
@@ -482,15 +497,19 @@ class PlayerWindow(QWidget):
         self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
         self.setWindowTitle(f"{title} · {APP_NAME}")
         self.title = title
-        self.tracks = [load_track(p, name) for name, p in paths]
-        self.player = Player(self.tracks)
+        rate = output_rate()
+        self.tracks = [load_track(p, name, rate) for name, p in paths]
+        self.player = Player(self.tracks, rate)
+        self._rate = rate  # the rate self.originals and the timeline are in
         self.originals = [t.data for t in self.tracks]  # untransposed audio
         self.song = SongData(paths[0][1])
         self.semitones = 0
         self._bridge = _Bridge()
         self._bridge.tempo_ready.connect(self._tempo_ready)
         self._bridge.transposed.connect(self._transposed)
-        self.resize(1060, RULER_H + LANE_H * len(self.tracks) + 150)
+        self._bridge.exported.connect(self._exported)
+        room = self.screen().availableGeometry().height() - 60 if self.screen() else 900
+        self.resize(1060, min(room, RULER_H + LANE_H * len(self.tracks) + 150))
         self.setMinimumWidth(780)  # the top row, with its vocals button, just fits
 
         self.timeline = Timeline(self.player)
@@ -507,7 +526,7 @@ class PlayerWindow(QWidget):
         headers.setSpacing(0)
         self.headers = []
         for i, t in enumerate(self.tracks):
-            h = TrackHeader(t, TRACK_COLOURS[i % len(TRACK_COLOURS)])
+            h = TrackHeader(t, self.timeline.colours[i], key=str(i + 1) if i < 9 else "")
             h.changed.connect(self.timeline.invalidate)
             headers.addWidget(h, 1)
             self.headers.append(h)
@@ -531,6 +550,7 @@ class PlayerWindow(QWidget):
                 b.setIcon(ic)
                 b.setIconSize(QSize(20, 20))
             b.setToolTip(tip + (f" ({shortcut})" if shortcut else ""))
+            b.setAccessibleName(tip)
             b.setAutoRaise(True)
             b.setFocusPolicy(Qt.FocusPolicy.NoFocus)
             b.clicked.connect(slot)
@@ -563,15 +583,16 @@ class PlayerWindow(QWidget):
         self.master.setRange(0, 100)
         self.master.setValue(100)
         self.master.setFixedWidth(110)
-        self.master.setToolTip("Overall volume")
+        self.master.setToolTip("Overall volume, for listening only")
+        self.master.setAccessibleName("Overall volume")
         self.master.valueChanged.connect(lambda v: setattr(self.player, "master", v / 100))
         vol_icon = QLabel()
         ic = theme_icon("AudioVolumeHigh")
         if not ic.isNull():
             vol_icon.setPixmap(ic.pixmap(18, 18))
         self.export_btn = export = QPushButton("Export Mix…")
-        export.setToolTip("Save what you hear (with your volume, mute and solo settings) "
-                          "as a new file")
+        export.setToolTip("Save this mix (with each track's volume, mute and solo) as a "
+                          f"new file ({CTRL}+E)")
         export.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         export.clicked.connect(self.export_mix)
         self.vocals_btn = QPushButton()
@@ -604,8 +625,8 @@ class PlayerWindow(QWidget):
         hint.setContentsMargins(16, 8, 16, 10)
         hint.addWidget(self.sel_label, 1)
         hint.addWidget(small(secondary(QLabel(
-            "Space play/pause · ← → skip · click to jump · "
-            + ("⌘" if sys.platform == "darwin" else "Ctrl") + " + scroll to zoom")), 0.85))
+            f"Space play/pause · ← → skip · 1 to {len(self.tracks)} mute · "
+            f"{CTRL} + scroll to zoom")), 0.85))
 
         root = QVBoxLayout(self)
         root.setContentsMargins(0, 0, 0, 0)
@@ -630,6 +651,11 @@ class PlayerWindow(QWidget):
                           (QKeySequence.StandardKey.Close, self.close)]:
             sc = QShortcut(QKeySequence(key), self)
             sc.activated.connect(slot)
+        for i, h in enumerate(self.headers[:9], 1):
+            for key, button in ((str(i), h.mute), (f"Ctrl+{i}", h.solo)):
+                QShortcut(QKeySequence(key), self).activated.connect(button.toggle)
+        for key, button in (("Ctrl+E", self.export_btn), ("Ctrl+S", self.save_loop_btn)):
+            QShortcut(QKeySequence(key), self).activated.connect(button.click)
 
         self.timer = QTimer(self)
         self.timer.setInterval(33)
@@ -643,9 +669,7 @@ class PlayerWindow(QWidget):
         if self.song.data.get("tempo"):
             self._tempo_ready(Tempo.from_dict(self.song.data["tempo"]))
         else:
-            mix = sum(t.data for t in self.tracks)
-            threading.Thread(target=lambda: self._bridge.tempo_ready.emit(
-                analyse(mix, self.player.samplerate)), daemon=True).start()
+            self._detect_tempo()
         if self.song.data.get("transpose"):
             self._set_key(int(self.song.data["transpose"]))
 
@@ -657,7 +681,25 @@ class PlayerWindow(QWidget):
             self.timeline.follow = True
             if not self.player.play(self._count_in_audio()):
                 QMessageBox.warning(self, "Can't play audio", self.player.error or "")
+            self._follow_rate()
         self._update_play_icon()
+
+    def _follow_rate(self):
+        """The output device changed to one with another sample rate: the player has
+        converted its audio, so bring everything else that counts in frames along."""
+        old, new = self._rate, self.player.samplerate
+        if old == new:
+            return
+        self._rate = new
+        if self.semitones:
+            self.originals = [np.ascontiguousarray(audio_io.resample(d.T, old, new).T)
+                              for d in self.originals]
+        else:
+            self.originals = [t.data for t in self.tracks]
+        if sel := self.timeline.selection:
+            self.timeline.selection = tuple(int(x * new / old) for x in sel)
+        self.timeline.fit()
+        self._update_time()
 
     def _update_play_icon(self):
         ic = theme_icon("MediaPlaybackPause" if self.player.playing else "MediaPlaybackStart")
@@ -903,9 +945,19 @@ class PlayerWindow(QWidget):
     def _redetect_tempo(self):
         self.song.set("tempo", None)
         self.tempo_btn.setText("Finding the beat…")
-        mix = sum(t.data for t in self.tracks)
-        threading.Thread(target=lambda: self._bridge.tempo_ready.emit(
-            analyse(mix, self.player.samplerate)), daemon=True).start()
+        self._detect_tempo()
+
+    def _detect_tempo(self):
+        tracks, rate, bridge = list(self.tracks), self.player.samplerate, self._bridge
+
+        def work():
+            try:
+                tempo = analyse(mixdown(tracks), rate)
+            except Exception as exc:  # noqa: BLE001 - silence, or a few samples of sound
+                print(f"tempo: {exc}", file=sys.stderr)
+                tempo = None
+            bridge.tempo_ready.emit(tempo)
+        threading.Thread(target=work, daemon=True).start()
 
     def _count_in_audio(self):
         tp = self.timeline.tempo
@@ -926,16 +978,23 @@ class PlayerWindow(QWidget):
         self.key_up.setEnabled(semitones < 12)
         self.song.set("transpose", semitones)
         sr = self.player.samplerate
-        originals = self.originals
+        originals, bridge = self.originals, self._bridge
 
         def work():
-            out = [transpose(d, sr, semitones) for d in originals]
-            self._bridge.transposed.emit(semitones, out)
+            try:
+                out = [transpose(d, sr, semitones) for d in originals]
+            except Exception as exc:  # noqa: BLE001
+                print(f"transpose: {exc}", file=sys.stderr)
+                out = None
+            bridge.transposed.emit(semitones, out)
         threading.Thread(target=work, daemon=True).start()
 
     def _transposed(self, semitones: int, datas):
         if semitones != self.semitones:
             return  # the user has already moved on to another key
+        if datas is None:
+            self.key_label.setText("Couldn't change key")
+            return
         self.player.replace_audio(datas)
         self.key_label.setText(describe_key(semitones).split(" (")[0])
         self.key_label.setToolTip(describe_key(semitones))
@@ -1037,27 +1096,60 @@ class PlayerWindow(QWidget):
         folder = first.parent if first else Path.home()
         sel = self.timeline.selection
         suffix = " (selection)" if sel else ""
-        name, _ = QFileDialog.getSaveFileName(
-            self, "Export Mix", str(folder / f"{self.title} - My Mix{suffix}.wav"),
-            "WAV (*.wav);;FLAC (*.flac);;MP3 (*.mp3)")
+        kinds = {"WAV (*.wav)": ".wav", "FLAC (*.flac)": ".flac", "MP3 (*.mp3)": ".mp3"}
+        title = audio_io.safe_filename(self.title)
+        name, kind = QFileDialog.getSaveFileName(
+            self, "Export Mix", str(folder / f"{title} - My Mix{suffix}.wav"), ";;".join(kinds))
         if not name:
             return
-        path = Path(name)
-        fmt = {".flac": "flac", ".mp3": "mp3"}.get(path.suffix.lower(), "wav24")
+        path, ext = export_path(Path(name), kinds.get(kind, ".wav"))
+        if path != Path(name) and path.exists() and QMessageBox.question(
+                self, "Replace the file?", f"{path.name} already exists. Replace it?"
+        ) != QMessageBox.StandardButton.Yes:
+            return
+        if any(t.path and t.path.exists() and path.exists() and t.path.samefile(path)
+               for t in self.tracks):
+            QMessageBox.warning(self, "Choose another name",
+                                "That file is one of the tracks in this player.")
+            return
         a, b = sel if sel else (0, self.player.length)
-        audio = self.player.render(a, b)
-        self.setCursor(Qt.CursorShape.WaitCursor)
-        try:
-            audio_io.write(path, audio, self.player.samplerate, fmt)
-        except Exception as exc:  # noqa: BLE001
-            QMessageBox.warning(self, "Export failed", str(exc))
-        finally:
-            self.unsetCursor()
+        self.export_btn.setEnabled(False)
+        self.export_btn.setText("Exporting…")
+        # What is mixed is decided now; turning a knob while it saves changes nothing.
+        player = Player([copy.copy(t) for t in self.tracks], self.player.samplerate)
+        bridge = self._bridge
+
+        def work():
+            try:
+                audio_io.write(path, player.render(a, b), player.samplerate,
+                               {".flac": "flac", ".mp3": "mp3"}.get(ext, "wav24"))
+                bridge.exported.emit(path.name, "")
+            except Exception as exc:  # noqa: BLE001
+                bridge.exported.emit(path.name, str(exc) or type(exc).__name__)
+        # Not a daemon: closing the window mustn't cut the file short.
+        threading.Thread(target=work).start()
+
+    def _exported(self, name: str, error: str):
+        self.export_btn.setEnabled(True)
+        self.export_btn.setText("Export Mix…")
+        if error:
+            QMessageBox.warning(self, "Export failed", error)
+        else:
+            self.sel_label.setText(f"Saved {name}")
 
     def closeEvent(self, e):
         self.timer.stop()
         self.player.close()
         super().closeEvent(e)
+
+
+def export_path(path: Path, chosen: str) -> tuple[Path, str]:
+    """Where to save, and as what: a known ending in the name decides, otherwise the
+    kind picked in the dialog."""
+    ext = path.suffix.lower()
+    if ext in (".wav", ".flac", ".mp3"):
+        return path, ext
+    return path.with_name(path.name + chosen), chosen
 
 
 def open_player(guitar: Path, backing: Path, title: str, parent=None) -> PlayerWindow:

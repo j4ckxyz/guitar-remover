@@ -39,6 +39,15 @@ def _apply_platform_style(app) -> None:
         app.setStyle("Fusion")
 
 
+def identify(app) -> None:
+    """Names that decide where settings, models and songs are kept."""
+    from . import APP_NAME, ORG_NAME, __version__
+    app.setOrganizationName(ORG_NAME)
+    app.setOrganizationDomain("guitarremover.app")
+    app.setApplicationName(APP_NAME)
+    app.setApplicationVersion(__version__)
+
+
 def selftest(song: str, out_dir: str) -> int:
     """Headless check that the (possibly frozen) app can really separate audio:
     ``GuitarRemover --selftest SONG OUT_DIR``."""
@@ -47,13 +56,12 @@ def selftest(song: str, out_dir: str) -> int:
 
     from PySide6.QtCore import QCoreApplication
 
-    from . import APP_NAME, ORG_NAME, hardware
+    from . import hardware
     from .separator import JobConfig, Separator
     from .settings import Settings
 
     app = QCoreApplication(sys.argv[:1])  # needed for QStandardPaths/QSettings
-    app.setOrganizationName(ORG_NAME)
-    app.setApplicationName(APP_NAME)
+    identify(app)
     hw = hardware.detect()
     plan = hardware.plan_resources(hw)
     print(hw.summary, "->", plan.device, flush=True)
@@ -111,6 +119,9 @@ def main() -> int:
             print(__version__)
             return 0
         return updater.cli_update(check_only=sys.argv[1] == "--check-update")
+    if len(sys.argv) >= 2 and sys.argv[1] == "api":
+        from .api.cli import main as api_main
+        return api_main(sys.argv[2:])
     if sys.platform.startswith("linux"):
         # Lets Wayland compositors match the window to guitar-remover.desktop (icon).
         from PySide6.QtGui import QGuiApplication
@@ -119,7 +130,7 @@ def main() -> int:
     from PySide6.QtCore import QCoreApplication, QEvent, Qt
     from PySide6.QtWidgets import QApplication
 
-    from . import APP_ID, APP_NAME, ORG_NAME, __version__
+    from . import APP_ID, APP_NAME, ORG_NAME
 
     if sys.platform == "win32":
         try:  # own taskbar icon/group instead of python.exe's
@@ -128,10 +139,7 @@ def main() -> int:
         except Exception:
             pass
 
-    QCoreApplication.setOrganizationName(ORG_NAME)
-    QCoreApplication.setOrganizationDomain("guitarremover.app")
-    QCoreApplication.setApplicationName(APP_NAME)
-    QCoreApplication.setApplicationVersion(__version__)
+    identify(QCoreApplication)
     QApplication.setHighDpiScaleFactorRoundingPolicy(
         Qt.HighDpiScaleFactorRoundingPolicy.PassThrough)
 
@@ -169,4 +177,9 @@ def main() -> int:
     files = app.pending + [Path(a) for a in sys.argv[1:] if Path(a).is_file()]
     if files:
         win.add_files(files)
-    return app.exec()
+    code = app.exec()
+    if win.runner.isRunning():
+        # Still inside a long library call: destroying its thread would crash. Working
+        # files left behind are deleted at the next start.
+        os._exit(code)
+    return code

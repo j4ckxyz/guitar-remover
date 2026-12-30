@@ -7,7 +7,7 @@ from PySide6.QtCore import QSettings, QStandardPaths
 
 from . import APP_NAME, models
 from .hardware import POWER_BALANCED
-from .separator import DEFAULT_QUALITY, QUALITY_PRESETS, JobConfig
+from .separator import DEFAULT_QUALITY, PARTS, QUALITY_PRESETS, JobConfig, ordered
 
 
 def default_output_dir() -> Path:
@@ -22,7 +22,12 @@ DEFAULTS: dict[str, object] = {
     "save_next_to_original": False,
     "folder_per_song": True,
     "format": "wav24",
+    # Comma-separated parts. "auto": follow the settings used up to version 1.3
+    # (remove_vocals, target_stem and export_stems), so nothing changes on updating.
+    "save_parts": "auto",
+    "leave_out": "auto",
     "remove_vocals": False,
+    "match_rate": False,  # save at the song's own sample rate
     "auto_start": True,
     "reveal_when_done": False,
     "open_player_when_done": True,
@@ -47,6 +52,8 @@ DEFAULTS: dict[str, object] = {
     "update_mode": "ask",  # "ask" | "auto" | "off"
     "update_last_check": 0.0,
     "update_skip": "",
+    "api_enabled": False,  # agent access: off unless switched on here
+    "api_port": 8766,
 }
 
 
@@ -81,6 +88,31 @@ class Settings:
         for k, v in perf.items():
             self._q.setValue(k, v)
 
+    # -- which parts to make ---------------------------------------------------
+    @property
+    def _target(self) -> str:
+        t = self.get("target_stem")
+        return "guitar" if t == "auto" else t
+
+    def saved_parts(self) -> tuple[str, ...]:
+        """Parts saved as files of their own."""
+        v = self.get("save_parts")
+        if v == "auto":
+            return PARTS if self.get("export_stems") else (self._target,)
+        return ordered(p for p in v.split(",") if p in PARTS)
+
+    def left_out(self) -> tuple[str, ...]:
+        """Parts missing from the backing track. None: no backing track."""
+        v = self.get("leave_out")
+        if v == "auto":
+            return ordered((self._target, *(("vocals",) if self.get("remove_vocals") else ())))
+        return ordered(p for p in v.split(",") if p in PARTS)
+
+    def set_parts(self, saved, left_out) -> None:
+        self.set("save_parts", ",".join(ordered(saved)) or "none")
+        self.set("leave_out", ",".join(ordered(left_out)) or "none")
+        self.set("remove_vocals", "vocals" in left_out)  # still right after a downgrade
+
     # -- derived values ----------------------------------------------------
     @property
     def output_dir(self) -> Path:
@@ -102,21 +134,28 @@ class Settings:
     def quality_params(self) -> tuple[int, float]:
         if self.get("custom_quality"):
             return self.get("shifts"), self.get("overlap")
-        shifts, overlap, *_ = QUALITY_PRESETS[self.get("quality")]
+        level = min(max(self.get("quality"), 0), len(QUALITY_PRESETS) - 1)
+        shifts, overlap, *_ = QUALITY_PRESETS[level]
         return shifts, overlap
 
     def job_config(self, src: Path, vocals_only: bool = False) -> JobConfig:
         shifts, overlap = self.quality_params()
         out = src.parent if self.get("save_next_to_original") else self.output_dir
+        saved, left_out = self.saved_parts(), self.left_out()
+        if not saved and not left_out:
+            saved = left_out = ("guitar",)
+        target = (left_out or saved)[0]
         return JobConfig(
             model_ref=self.get("model"),
-            target_stem=self.get("target_stem"),
+            target_stem="auto" if target == "guitar" else target,
             shifts=shifts,
             overlap=overlap,
             backing_method=self.get("backing_method"),
-            also_remove=("vocals",) if self.get("remove_vocals") else (),
+            also_remove=left_out[1:],
+            save_parts=saved,
+            save_backing=bool(left_out),
+            match_rate=self.get("match_rate"),
             vocals_only=vocals_only,
-            export_stems=self.get("export_stems"),
             fmt=self.get("format"),
             clip_mode=self.get("clip_mode"),
             output_dir=out,

@@ -2,6 +2,8 @@
 looping, all mixed live in the audio callback so changes are heard instantly."""
 from __future__ import annotations
 
+import contextlib
+import math
 import threading
 from dataclasses import dataclass
 from pathlib import Path
@@ -38,11 +40,33 @@ def load_track(path: Path, name: str | None = None, samplerate: int = SAMPLERATE
 
 
 def compute_peaks(t: Track) -> None:
-    n = t.frames // PEAK_BLOCK
-    mono = np.abs(t.data[: n * PEAK_BLOCK]).max(axis=1).reshape(n, PEAK_BLOCK)
-    t.peaks = mono.max(axis=1)
-    sq = (t.data[: n * PEAK_BLOCK] ** 2).mean(axis=1).reshape(n, PEAK_BLOCK)
-    t.rms = np.sqrt(sq.mean(axis=1))
+    n = max(1, math.ceil(t.frames / PEAK_BLOCK))  # the last block may be part empty
+    x = np.zeros((n * PEAK_BLOCK, 2), np.float32)
+    x[:t.frames] = t.data
+    t.peaks = np.abs(x).max(axis=1).reshape(n, PEAK_BLOCK).max(axis=1)
+    t.rms = np.sqrt((x ** 2).mean(axis=1).reshape(n, PEAK_BLOCK).mean(axis=1))
+
+
+def mixdown(tracks: list[Track]) -> np.ndarray:
+    """Every track added up (frames, 2). They needn't be the same length."""
+    out = np.zeros((max(t.frames for t in tracks), 2), np.float32)
+    for t in tracks:
+        out[:t.frames] += t.data
+    return out
+
+
+def output_rate() -> int:
+    """The rate to play at: 44.1 kHz, or the output device's own if it can't do that.
+    Asked before loading, so waveforms, loops and playback all share one rate."""
+    try:
+        import sounddevice as sd
+        try:
+            sd.check_output_settings(samplerate=SAMPLERATE, channels=2, dtype="float32")
+        except Exception:  # noqa: BLE001
+            return int(sd.query_devices(kind="output")["default_samplerate"])
+    except Exception:  # noqa: BLE001 - no audio library or device: play() explains
+        pass
+    return SAMPLERATE
 
 
 def audible(tracks: list[Track]) -> list[Track]:
@@ -51,8 +75,8 @@ def audible(tracks: list[Track]) -> list[Track]:
 
 
 def mix(tracks: list[Track], start: int, frames: int, master: float = 1.0,
-        loop: tuple[int, int] | None = None, length: int | None = None
-        ) -> tuple[np.ndarray, int, bool]:
+        loop: tuple[int, int] | None = None, length: int | None = None,
+        clip: bool = True) -> tuple[np.ndarray, int, bool]:
     """Mix ``frames`` frames starting at ``start``.
 
     Returns (audio (frames, 2), next position, reached_end). With a loop the
@@ -82,7 +106,8 @@ def mix(tracks: list[Track], start: int, frames: int, master: float = 1.0,
         pos = loop[0]  # so the next block starts inside the loop again
     if master != 1.0:
         out *= master
-    np.clip(out, -1.0, 1.0, out=out)
+    if clip:
+        np.clip(out, -1.0, 1.0, out=out)
     return out, pos, ended
 
 
@@ -121,16 +146,24 @@ class Player:
             self._stream = sd.OutputStream(samplerate=self.samplerate, channels=2,
                                            dtype="float32", callback=self._callback)
         except Exception:
-            # Device can't do 44.1 kHz: resample the tracks to what it can do.
+            # The device changed since the tracks were loaded (headphones, say) and can't
+            # do their rate: convert the tracks to what it can do.
             try:
                 rate = int(sd.query_devices(kind="output")["default_samplerate"])
-                self._resample(rate)
+                self.resample(rate)
                 self._stream = sd.OutputStream(samplerate=rate, channels=2,
                                                dtype="float32", callback=self._callback)
             except Exception as exc:  # noqa: BLE001
                 self.error = f"Couldn't open the audio output: {exc}"
                 return False
-        self._stream.start()
+        try:
+            self._stream.start()
+        except Exception as exc:  # noqa: BLE001 - unplugged, or taken by another app
+            with contextlib.suppress(Exception):
+                self._stream.close()
+            self._stream = None
+            self.error = f"Couldn't start the audio output: {exc}"
+            return False
         return True
 
     def replace_audio(self, datas: list[np.ndarray]) -> None:
@@ -139,19 +172,20 @@ class Player:
             for t, d in zip(self.tracks, datas):
                 t.data = d
 
-    def _resample(self, rate: int) -> None:
-        ratio = rate / self.samplerate
+    def resample(self, rate: int) -> None:
+        """Convert everything that is measured in frames to another sample rate."""
+        old = self.samplerate
+        if rate == old:
+            return
         for t in self.tracks:
-            n = int(t.frames * ratio)
-            x = np.linspace(0, t.frames - 1, n)
-            t.data = np.ascontiguousarray(np.stack(
-                [np.interp(x, np.arange(t.frames), t.data[:, c]) for c in range(2)],
-                axis=1).astype(np.float32))
-        self.position = int(self.position * ratio)
-        if self.loop:
-            self.loop = (int(self.loop[0] * ratio), int(self.loop[1] * ratio))
-        self.samplerate = rate
-        self.length = max(t.frames for t in self.tracks)
+            t.data = np.ascontiguousarray(audio_io.resample(t.data.T, old, rate).T)
+            compute_peaks(t)
+        with self._lock:
+            self.position = int(self.position * rate / old)
+            if self.loop:
+                self.loop = tuple(int(x * rate / old) for x in self.loop)
+            self.samplerate = rate
+            self.length = max(t.frames for t in self.tracks)
 
     def _callback(self, outdata, frames, _time, _status):
         with self._lock:
@@ -225,7 +259,12 @@ class Player:
             self.loop = loop
 
     def render(self, start: int = 0, end: int | None = None) -> np.ndarray:
-        """The current mix (volumes, mutes, solos) as (2, frames) for export."""
+        """The current mix (volumes, mutes, solos) as (2, frames) for export. The overall
+        volume is for listening, so it doesn't make the file quieter, and a mix that is
+        too loud is turned down rather than clipped."""
         end = self.length if end is None else end
-        out, _, _ = mix(self.tracks, start, end - start, self.master, None, self.length)
+        out, _, _ = mix(self.tracks, start, end - start, 1.0, None, self.length, clip=False)
+        peak = float(np.abs(out).max()) if out.size else 0.0
+        if peak > 0.999:
+            out *= 0.999 / peak
         return out.T.copy()

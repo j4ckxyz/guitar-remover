@@ -25,6 +25,9 @@ dependencies = [
 [project.optional-dependencies]
 dev = ["pytest", "pyflakes", "pyinstaller>=6.10"]
 
+[project.scripts]  # with a console, which the windowed command lacks on Windows
+guitar-remover-api = "guitar_remover.api.cli:main"
+
 [project.gui-scripts]
 guitar-remover = "guitar_remover.app:main"
 

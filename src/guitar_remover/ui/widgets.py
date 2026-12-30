@@ -2,16 +2,20 @@
 and the user's accent colour are picked up automatically."""
 from __future__ import annotations
 
+import html
+import os
 import subprocess
 import sys
 from pathlib import Path
 
 from PySide6.QtCore import QPointF, QRectF, QSize, Qt, QUrl, Signal
 from PySide6.QtGui import QColor, QDesktopServices, QFont, QIcon, QPainter, QPalette, QPen
-from PySide6.QtWidgets import (QFrame, QHBoxLayout, QLabel, QProgressBar, QPushButton,
-                               QSizePolicy, QSlider, QToolButton, QVBoxLayout, QWidget)
+from PySide6.QtWidgets import (QAbstractButton, QComboBox, QFrame, QHBoxLayout, QLabel,
+                               QProgressBar, QPushButton, QSizePolicy, QSlider, QToolButton,
+                               QVBoxLayout, QWidget)
 
 from ..audio_io import AUDIO_EXTENSIONS
+from ..separator import BACKING_LABEL, PART_LABELS, PARTS, backing_label, ordered
 from .icon import pick_path
 
 
@@ -58,6 +62,26 @@ def mix(a: QColor, b: QColor, t: float) -> QColor:
                            a.blueF() * (1 - t) + b.blueF() * t)
 
 
+MAX_DROP = 2000  # songs from one drop: more than that is a mistake, not a playlist
+
+
+def may_have_audio(urls) -> bool:
+    """Quick check while dragging: never looks inside folders, which can be huge."""
+    return any(u.isLocalFile() and (Path(u.toLocalFile()).suffix.lower() in AUDIO_EXTENSIONS
+                                    or os.path.isdir(u.toLocalFile())) for u in urls)
+
+
+def _own_output(folder: str, name: str, names: set[str]) -> bool:
+    """A separate part we saved earlier, next to its backing track. Splitting those
+    again when a whole folder is added would only make copies of copies."""
+    if Path(folder).name == "Stems":
+        return True
+    stem = Path(name).stem
+    song, _, label = stem.rpartition(" - ")
+    return (label in PART_LABELS.values() or label.startswith(f"{BACKING_LABEL} (")) and any(
+        n.startswith(f"{song} - {BACKING_LABEL}") for n in names if n != name)
+
+
 def audio_files(urls) -> list[Path]:
     """Expand dropped files/folders to supported audio files."""
     out: list[Path] = []
@@ -66,8 +90,14 @@ def audio_files(urls) -> list[Path]:
             continue
         p = Path(u.toLocalFile())
         if p.is_dir():
-            out += sorted(f for f in p.rglob("*") if f.suffix.lower() in AUDIO_EXTENSIONS
-                          and not f.name.startswith("."))
+            for folder, dirs, files in os.walk(p):  # skips what it can't read
+                dirs[:] = sorted(d for d in dirs if not d.startswith("."))
+                names = set(files)
+                out += [Path(folder, f) for f in sorted(files)
+                        if Path(f).suffix.lower() in AUDIO_EXTENSIONS
+                        and not f.startswith(".") and not _own_output(folder, f, names)]
+                if len(out) >= MAX_DROP:
+                    return out[:MAX_DROP]
         elif p.suffix.lower() in AUDIO_EXTENSIONS:
             out.append(p)
     return out
@@ -198,12 +228,221 @@ class DropZone(QWidget):
             p.drawText(sr, Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignTop, sub)
 
 
+# One colour per part, the same on the main window and in the player.
+PART_COLOURS = {"guitar": "#f5793a", "vocals": "#b35cf0", "drums": "#e84a6f",
+                "bass": "#2bb673", "piano": "#d9a400", "other": "#4fa3b8"}
+
+
+def heading(text: str) -> QLabel:
+    label = QLabel(text)
+    f = label.font()
+    f.setWeight(QFont.Weight.DemiBold)
+    label.setFont(f)
+    return label
+
+
+class PartChip(QAbstractButton):
+    """A part to switch on or off, with its colour and a tick (never colour alone)."""
+
+    def __init__(self, part: str, parent=None):
+        super().__init__(parent)
+        self.part = part
+        self.setText(PART_LABELS[part])
+        self.setCheckable(True)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self.setAttribute(Qt.WidgetAttribute.WA_Hover)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+
+    def sizeHint(self):
+        fm = self.fontMetrics()
+        return QSize(fm.horizontalAdvance(self.text()) + 36, fm.height() + 12)
+
+    minimumSizeHint = sizeHint
+
+    def paintEvent(self, _):
+        pal = self.palette()
+        base = pal.color(QPalette.ColorRole.Window)
+        text = pal.color(QPalette.ColorRole.WindowText)
+        colour = QColor(PART_COLOURS[self.part])
+        if not self.isEnabled():
+            colour, text = mix(colour, base, 0.6), mix(base, text, 0.4)
+        on = self.isChecked()
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        r = QRectF(self.rect()).adjusted(1, 1, -1, -1)
+        fill = mix(base, colour, 0.20) if on else mix(base, text, 0.03)
+        if self.underMouse() and self.isEnabled():
+            fill = mix(fill, text, 0.06)
+        p.setPen(QPen(colour if on else mix(base, text, 0.22), 1.2))
+        p.setBrush(fill)
+        p.drawRoundedRect(r, r.height() / 2, r.height() / 2)
+        if self.hasFocus():
+            p.setPen(QPen(pal.color(QPalette.ColorRole.Accent), 2))
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.drawRoundedRect(r, r.height() / 2, r.height() / 2)
+        tw = self.fontMetrics().horizontalAdvance(self.text())
+        x, cy = (self.width() - tw - 16) / 2, self.height() / 2
+        if on:
+            tick = QPen(text, 1.8)
+            tick.setCapStyle(Qt.PenCapStyle.RoundCap)
+            p.setPen(tick)
+            p.drawPolyline([QPointF(x, cy), QPointF(x + 3.5, cy + 3.5), QPointF(x + 9.5, cy - 4)])
+        else:
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(mix(base, colour, 0.75))
+            p.drawEllipse(QPointF(x + 5, cy), 3.5, 3.5)
+        p.setPen(text)
+        p.drawText(QRectF(x + 16, 0, tw + 4, self.height()), Qt.AlignmentFlag.AlignVCenter,
+                   self.text())
+
+
+class ChipRow(QWidget):
+    changed = Signal()
+
+    def __init__(self, tip: str, parent=None):
+        super().__init__(parent)
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(5)
+        self.chips = {p: PartChip(p) for p in PARTS}
+        for part, chip in self.chips.items():
+            chip.setAccessibleName(f"{tip}: {PART_LABELS[part]}")
+            chip.clicked.connect(self.changed)
+            lay.addWidget(chip)
+
+    def value(self) -> tuple[str, ...]:
+        return tuple(p for p, c in self.chips.items() if c.isChecked() and not c.isHidden())
+
+    def set_value(self, parts):
+        for p, c in self.chips.items():
+            c.setChecked(p in parts)
+
+
+G, V, D, B = ("guitar",), ("vocals",), ("drums",), ("bass",)
+PRESETS = [  # label, parts saved on their own, parts left out of the backing track
+    ("Guitar and backing track", G, G),
+    ("Guitar and backing track, no vocals", G, G + V),
+    ("Bass and backing track", B, B),
+    ("Drums and backing track", D, D),
+    ("Vocals and instrumental", V, V),
+    ("All six parts", PARTS, ()),
+    ("All six parts and backing track", PARTS, G),
+]
+
+
+def describe_outputs(saved, left_out) -> str:
+    """The files a song turns into, in words."""
+    names = [PART_LABELS[p] for p in ordered(saved)]
+    if len(names) == len(PARTS):
+        names = ["All six parts"]
+    if left_out:
+        names.append(backing_label(left_out))
+    return names[0] if len(names) == 1 else f"{', '.join(names[:-1])} and {names[-1]}"
+
+
+class PartPicker(QFrame):
+    """Which files each song turns into: a preset for the usual choices, and a switch
+    for every part underneath, always showing exactly what will be saved."""
+
+    changed = Signal()
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setFrameShape(QFrame.Shape.NoFrame)
+        self.preset = QComboBox()
+        self.preset.setAccessibleName("What to make from each song")
+        for label, saved, out in PRESETS:
+            self.preset.addItem(label, (saved, out))
+        self.preset.activated.connect(self._preset_chosen)
+        self.saved = ChipRow("Save on its own")
+        self.left_out = ChipRow("Leave out of the backing track")
+        self.summary = small(secondary(QLabel()), 0.92)
+        self.summary.setWordWrap(True)
+        for row in (self.saved, self.left_out):
+            row.changed.connect(self._chips_changed)
+
+        top = QHBoxLayout()
+        top.addWidget(heading("What to make"))
+        top.addStretch(1)
+        top.addWidget(self.preset)
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(14, 10, 14, 11)
+        lay.setSpacing(5)
+        lay.addLayout(top)
+        for text, row in (("Save on their own", self.saved),
+                          ("Leave out of the backing track", self.left_out)):
+            label = small(secondary(QLabel(text)), 0.92)
+            lay.addSpacing(2)
+            lay.addWidget(label)
+            lay.addWidget(row)
+        lay.addSpacing(2)
+        lay.addWidget(self.summary)
+        self._last = (G, G)
+
+    def paintEvent(self, e):
+        paint_card(self)
+
+    def value(self) -> tuple[tuple[str, ...], tuple[str, ...]]:
+        return self.saved.value(), self.left_out.value()
+
+    def set_value(self, saved, left_out):
+        self.saved.set_value(saved)
+        self.left_out.set_value(left_out)
+        self._last = self.value()
+        self._refresh()
+
+    def set_four_part_model(self, on: bool):
+        """Four-part models hold the guitar together with keys and everything else."""
+        for row in (self.saved, self.left_out):
+            row.chips["piano"].setVisible(not on)
+            row.chips["other"].setVisible(not on)
+            chip = row.chips["guitar"]
+            chip.setText("Guitar + other" if on else PART_LABELS["guitar"])
+            chip.setToolTip("The chosen model can't tell the guitar from keys and synths"
+                            if on else "")
+            chip.updateGeometry()
+
+    def _preset_chosen(self, i: int):
+        data = self.preset.itemData(i)
+        if data:
+            self.set_value(*data)
+            self.changed.emit()
+
+    def _chips_changed(self):
+        if self.value() == ((), ()):  # there has to be something to make
+            self.set_value(*self._last)
+            return
+        self._last = self.value()
+        self._refresh()
+        self.changed.emit()
+
+    def _refresh(self):
+        saved, out = self.value()
+        i = next((i for i, (_, a, b) in enumerate(PRESETS)
+                  if set(a) == set(saved) and set(b) == set(out)), -1)
+        custom = self.preset.findText("Custom")
+        if i < 0:
+            if custom < 0:
+                self.preset.addItem("Custom", None)
+                custom = self.preset.count() - 1
+            i = custom
+        elif custom >= 0:
+            self.preset.removeItem(custom)
+        self.preset.setCurrentIndex(i)
+        n = len(saved) + bool(out)
+        self.summary.setText(f"Each song becomes {n} file{'s' if n != 1 else ''}: "
+                             f"{describe_outputs(saved, out)}.")
+
+
 class ElidedLabel(QLabel):
     """Shows long paths as "/Users/me/…/Backing Tracks" instead of cutting them off."""
 
-    def __init__(self, text: str = "", parent=None):
+    def __init__(self, text: str = "", parent=None,
+                 mode: Qt.TextElideMode = Qt.TextElideMode.ElideMiddle):
         super().__init__(parent)
-        self._full = text
+        self._full, self._mode = text, mode
+        self.setTextFormat(Qt.TextFormat.PlainText)  # file names can look like HTML
         self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         self.setText(text)
 
@@ -217,7 +456,7 @@ class ElidedLabel(QLabel):
 
     def _elide(self):
         fm = self.fontMetrics()
-        super().setText(fm.elidedText(self._full, Qt.TextElideMode.ElideMiddle, self.width()))
+        super().setText(fm.elidedText(self._full, self._mode, self.width()))
 
 
 class StepSlider(QWidget):
@@ -286,6 +525,17 @@ def fmt_duration(seconds: float) -> str:
     return f"{h} h {m} min"
 
 
+def paint_card(w: QWidget) -> None:
+    pal = w.palette()
+    base = pal.color(QPalette.ColorRole.Window)
+    text = pal.color(QPalette.ColorRole.WindowText)
+    p = QPainter(w)
+    p.setRenderHint(QPainter.RenderHint.Antialiasing)
+    p.setPen(QPen(mix(base, text, 0.12), 1))
+    p.setBrush(mix(base, text, 0.04 if base.lightness() > 128 else 0.06))
+    p.drawRoundedRect(QRectF(w.rect()).adjusted(0.5, 0.5, -0.5, -0.5), 10, 10)
+
+
 class JobRow(QFrame):
     """One song in the queue: name, progress, and actions when done."""
 
@@ -295,8 +545,11 @@ class JobRow(QFrame):
     retry_requested = Signal(int)
     remove_requested = Signal(int)
 
-    def __init__(self, job_id: int, src: Path, vocals_only: bool = False, parent=None):
+    def __init__(self, job_id: int, src: Path, vocals_only: bool = False, parent=None,
+                 makes: str = ""):
         super().__init__(parent)
+        self.makes = makes  # the files being made, in words
+        self.details = ""
         self.job_id = job_id
         self.src = src
         self.vocals_only = vocals_only  # an already split track having its vocals taken out
@@ -304,21 +557,22 @@ class JobRow(QFrame):
         self.setFrameShape(QFrame.Shape.NoFrame)
         self.setAutoFillBackground(False)
 
-        self.title = QLabel(src.stem)
+        self.title = ElidedLabel(src.stem, mode=Qt.TextElideMode.ElideRight)
         f = self.title.font()
         f.setWeight(QFont.Weight.DemiBold)
         self.title.setFont(f)
-        self.title.setTextInteractionFlags(Qt.TextInteractionFlag.NoTextInteraction)
         self.title.setMinimumWidth(80)
-        self.title.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
-        self.title.setToolTip(str(src))
+        self.title.setToolTip(html.escape(str(src)))
         self.status = small(secondary(QLabel("Waiting…")))
+        self.status.setTextFormat(Qt.TextFormat.PlainText)
+        self.status.setWordWrap(True)
         self.status.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         self.bar = QProgressBar()
         self.bar.setTextVisible(False)
         self.bar.setMaximumHeight(8)
         self.bar.setRange(0, 1000)
         self.bar.setValue(0)
+        self.bar.setAccessibleName(f"Progress of {src.stem}")
 
         self.close_btn = QToolButton()
         self.close_btn.setAutoRaise(True)
@@ -329,8 +583,7 @@ class JobRow(QFrame):
             self.close_btn.setText("✕")
         else:
             self.close_btn.setIcon(ic)
-        self.close_btn.setToolTip("Cancel")
-        self.close_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self._name_close("Cancel")
         self.close_btn.clicked.connect(self._close_clicked)
 
         self.actions = QWidget()
@@ -354,13 +607,17 @@ class JobRow(QFrame):
         folder = theme_icon("FolderOpen")
         if not folder.isNull():
             self.reveal.setIcon(folder)
-        self.reveal.clicked.connect(lambda: self.result and reveal_in_file_manager(self.result.backing))
+        self.reveal.clicked.connect(
+            lambda: self.result and reveal_in_file_manager(self.result.files[0]))
+        self.why = QPushButton("Details…")
+        self.why.clicked.connect(self._show_details)
         self.retry.clicked.connect(lambda: self.retry_requested.emit(self.job_id))
-        for b in (self.open_player, self.reveal, self.again, self.retry):
+        for b in (self.open_player, self.reveal, self.again, self.retry, self.why):
             al.addWidget(b)
         al.addStretch(1)
         self.actions.hide()
         self.retry.hide()
+        self.why.hide()
 
         top = QHBoxLayout()
         top.setContentsMargins(0, 0, 0, 0)
@@ -376,14 +633,21 @@ class JobRow(QFrame):
         self.state = "waiting"
 
     def paintEvent(self, e):
-        pal = self.palette()
-        base = pal.color(QPalette.ColorRole.Window)
-        text = pal.color(QPalette.ColorRole.WindowText)
-        p = QPainter(self)
-        p.setRenderHint(QPainter.RenderHint.Antialiasing)
-        p.setPen(QPen(mix(base, text, 0.12), 1))
-        p.setBrush(mix(base, text, 0.04 if base.lightness() > 128 else 0.06))
-        p.drawRoundedRect(QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5), 10, 10)
+        paint_card(self)
+
+    def _name_close(self, text: str):
+        self.close_btn.setToolTip(text)
+        self.close_btn.setAccessibleName(f"{text}: {self.src.stem}")
+
+    def _show_details(self):
+        from PySide6.QtWidgets import QMessageBox
+        box = QMessageBox(QMessageBox.Icon.Warning, "What went wrong",
+                          self.status.text().removeprefix("⚠︎ "),
+                          QMessageBox.StandardButton.Close, self)
+        box.setTextFormat(Qt.TextFormat.PlainText)
+        box.setInformativeText(str(self.src))
+        box.setDetailedText(self.details)
+        box.exec()
 
     def _close_clicked(self):
         if self.state in ("waiting", "running"):
@@ -393,12 +657,12 @@ class JobRow(QFrame):
 
     def set_waiting(self, text="Waiting…"):
         self.state = "waiting"
-        self.status.setText(text)
+        self.status.setText(text + (f" · {self.makes}" if self.makes else ""))
         self.bar.show()
         self.bar.setRange(0, 1000)
         self.bar.setValue(0)
         self.actions.hide()
-        self.close_btn.setToolTip("Cancel")
+        self._name_close("Cancel")
 
     def set_running(self, stage: str, frac: float, eta: float | None = None):
         self.state = "running"
@@ -423,29 +687,34 @@ class JobRow(QFrame):
         if getattr(result, "cached", False):
             txt = f"{done} in {fmt_duration(result.seconds)} · used the remembered separation"
         else:
-            txt = f"{done} in {fmt_duration(result.seconds)} · {speed:.1f}× faster than real time"
+            # "0.4× faster" would be nonsense on a slow computer.
+            txt = f"{done} in {fmt_duration(result.seconds)} · {speed:.1f}× real time"
+        n = len(result.files)
+        if not self.vocals_only:
+            txt += f" · {n} file{'s' if n != 1 else ''}"
         if notes:
             txt += f"\n{notes}"
         self.status.setText(txt)
-        self.status.setToolTip(str(result.folder))
+        self.status.setToolTip(html.escape("\n".join(str(p) for p in result.files)))
         self.actions.show()
         self.open_player.show()
         self.again.show()
         self.reveal.show()
         self.retry.hide()
-        self.close_btn.setToolTip("Remove from list")
+        self._name_close("Remove from list")
 
     def set_failed(self, message: str, details: str = ""):
         self.state = "failed"
         self.bar.hide()
         self.status.setText(f"⚠︎ {message}")
-        self.status.setToolTip(details[-2000:] if details else message)
+        self.details = details
         self.actions.show()
         self.open_player.hide()
         self.again.hide()
         self.reveal.hide()
         self.retry.show()
-        self.close_btn.setToolTip("Remove from list")
+        self.why.setVisible(bool(details))
+        self._name_close("Remove from list")
 
     def set_cancelled(self):
         self.state = "cancelled"
@@ -456,4 +725,4 @@ class JobRow(QFrame):
         self.again.hide()
         self.reveal.hide()
         self.retry.show()
-        self.close_btn.setToolTip("Remove from list")
+        self._name_close("Remove from list")
