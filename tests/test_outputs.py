@@ -43,9 +43,9 @@ def write(tmp_path, stems, **cfg):
     cfg = separator.JobConfig(output_dir=tmp_path, fmt="wav32f", keep_tags=False, **cfg)
     mix = sum(getattr(stems, "parts", stems).values())
     notes: list[str] = []
-    paths = separator.Separator(tmp_path)._write_outputs(
+    out = separator.Separator(tmp_path)._write_outputs(
         tmp_path / "Song.mp3", cfg, stems, mix, SR, "guitar", notes)
-    return paths, notes
+    return (out.guitar, out.backing, out.stems, out.folder), notes
 
 
 def read(path: Path) -> np.ndarray:
@@ -115,8 +115,9 @@ def split_song(tmp_path, parts, with_guitar=True) -> Path:
 def no_vocals(tmp_path, src, stems, **cfg):
     cfg = separator.JobConfig(output_dir=tmp_path / "elsewhere", fmt="wav32f",
                               keep_tags=False, vocals_only=True, **cfg)
-    return separator.Separator(tmp_path)._write_no_vocals(
+    out = separator.Separator(tmp_path)._write_no_vocals(
         src, cfg, stems, read(src), SR, [])
+    return out.guitar, out.backing, out.stems, out.folder
 
 
 def test_full_stop_in_the_name_is_not_an_extension(tmp_path, parts):

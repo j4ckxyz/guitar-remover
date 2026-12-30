@@ -7,7 +7,7 @@ from pathlib import Path
 
 from PySide6.QtCore import QEvent, QObject, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import QAction, QDesktopServices, QKeySequence, QPalette
-from PySide6.QtWidgets import (QApplication, QCheckBox, QFileDialog, QHBoxLayout, QLabel,
+from PySide6.QtWidgets import (QApplication, QComboBox, QFileDialog, QHBoxLayout, QLabel,
                                QMainWindow, QMessageBox, QPushButton, QScrollArea, QSizePolicy,
                                QToolButton, QVBoxLayout, QWidget)
 
@@ -18,7 +18,8 @@ from ..separator import (BACKING_LABEL, NO_VOCALS, QUALITY_PRESETS, is_backing_t
                          preset_cost, sibling)
 from ..settings import Settings
 from .widgets import mix as mix_color
-from .widgets import (DropZone, ElidedLabel, JobRow, StepSlider, audio_files, fmt_duration, open_file,
+from .widgets import (DropZone, ElidedLabel, JobRow, PartPicker, StepSlider, audio_files,
+                      describe_outputs, fmt_duration, heading, may_have_audio, open_file,
                       secondary, small, theme_icon)
 
 
@@ -41,8 +42,8 @@ class MainWindow(QMainWindow):
         self.hardware = None
         self.setWindowTitle(APP_NAME)
         self.setAcceptDrops(True)
-        self.setMinimumSize(460, 520)
-        self.resize(560, 660)
+        self.setMinimumSize(520, 600)
+        self.resize(600, 780)
 
         # Worker thread: imports torch and detects hardware in the background.
         self.runner = Runner(settings, self)
@@ -53,12 +54,18 @@ class MainWindow(QMainWindow):
         self.runner.failed_job.connect(self._on_failed)
         self.runner.cancelled_job.connect(self._on_cancelled)
         self.runner.idle.connect(self._update_title)
+        self.runner.broken.connect(self._on_broken)
+        self.runner.agent_busy.connect(self._agent_busy)
         self.runner.start()
+
+        from ..api.service import ApiService
+        self.api = ApiService(settings, self.runner)
 
         self._build_ui()
         self._build_menus()
         self._load_settings()
         self._pending_update = None  # (release, staged) to install when quitting
+        self.apply_api_setting()
         QTimer.singleShot(4000, lambda: self.check_for_updates(automatic=True))
 
     # ------------------------------------------------------------------ UI
@@ -83,11 +90,7 @@ class MainWindow(QMainWindow):
         for b in (self.update_notes, self.update_later, self.update_now):
             ub.addWidget(b)
         self.update_bar.setAutoFillBackground(True)
-        pal = self.update_bar.palette()
-        pal.setColor(QPalette.ColorRole.Window,
-                     mix_color(pal.color(QPalette.ColorRole.Window),
-                               pal.color(QPalette.ColorRole.Accent), 0.18))
-        self.update_bar.setPalette(pal)
+        self._tint_update_bar()
         self.update_bar.hide()
         self.update_later.clicked.connect(self._update_later)
         self.update_now.clicked.connect(self._update_now)
@@ -101,14 +104,29 @@ class MainWindow(QMainWindow):
         root.addWidget(self.drop, 1)
 
         # Queue
+        self.queue_bar = QWidget()
+        qb = QHBoxLayout(self.queue_bar)
+        qb.setContentsMargins(0, 0, 0, 0)
+        self.queue_title = heading("Songs")
+        self.cancel_btn = QPushButton("Cancel All")
+        self.cancel_btn.clicked.connect(self.cancel_all)
+        self.clear_btn = QPushButton("Clear Finished")
+        self.clear_btn.clicked.connect(self.clear_finished)
+        qb.addWidget(self.queue_title, 1)
+        qb.addWidget(self.cancel_btn)
+        qb.addWidget(self.clear_btn)
+        self.queue_bar.hide()
+        root.addWidget(self.queue_bar)
         self.queue_host = QWidget()
         self.queue_layout = QVBoxLayout(self.queue_host)
-        self.queue_layout.setContentsMargins(0, 0, 0, 0)
+        self.queue_layout.setContentsMargins(0, 0, 4, 0)
         self.queue_layout.setSpacing(8)
         self.queue_layout.addStretch(1)
         self.scroll = QScrollArea()
         self.scroll.setWidgetResizable(True)
         self.scroll.setFrameShape(QScrollArea.Shape.NoFrame)
+        self.scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.scroll.setMinimumHeight(110)
         self.scroll.setWidget(self.queue_host)
         self.scroll.viewport().setAutoFillBackground(False)
         self.queue_host.setAutoFillBackground(False)
@@ -118,34 +136,37 @@ class MainWindow(QMainWindow):
         self.empty_hint = secondary(QLabel())
         self.empty_hint.setWordWrap(True)
         self.empty_hint.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.empty_hint.setText("Everything runs on this computer, and nothing is uploaded.")
         root.addWidget(self.empty_hint)
-        root.addSpacing(4)
+
+        # Every part comes out of the same pass, so none of these cost extra time.
+        self.parts = PartPicker()
+        self.parts.changed.connect(self._parts_changed)
+        self.no_vocals = self.parts.left_out.chips["vocals"]
+        self.no_vocals.setToolTip("Leave the vocals out too, to play and sing along. For a "
+                                  "song you have already split, use File → Remove Vocals from "
+                                  "Split Songs…, or Remove Vocals in the player.")
+        root.addWidget(self.parts)
 
         # Speed vs quality
-        qlabel = QLabel("Speed and quality")
-        f = qlabel.font()
-        f.setWeight(f.Weight.DemiBold)
-        qlabel.setFont(f)
-        root.addWidget(qlabel)
+        root.addWidget(heading("Speed and quality"))
         self.quality = StepSlider("Faster", "Better", len(QUALITY_PRESETS))
         self.quality.valueChanged.connect(self._quality_changed)
         root.addWidget(self.quality)
 
-        # Vocals come out of the same pass as the guitar, so this costs no extra time.
-        self.no_vocals = QCheckBox("Remove the vocals too")
-        self.no_vocals.setToolTip(
-            "Saves one backing track with both the guitar and the vocals taken out, so "
-            "you can play and sing along with the band.\nIt takes no longer, and applies "
-            "to songs you add from now on and to Save Again.\nFor a song you have already "
-            "split, use File → Remove Vocals from Split Songs…, or Remove Vocals in the "
-            "player.")
-        self.no_vocals.toggled.connect(self._vocals_changed)
-        root.addWidget(self.no_vocals)
-
         # Output folder
         out_row = QHBoxLayout()
         out_row.setSpacing(8)
-        out_label = QLabel("Save to:")
+        out_label = QLabel("Save as")
+        self.fmt = QComboBox()
+        for key, (_, ext) in FORMATS.items():
+            detail = {"wav16": " 16-bit", "wav24": " 24-bit", "wav32f": " 32-bit float"}
+            self.fmt.addItem(ext[1:].upper() + detail.get(key, ""), key)
+            self.fmt.setItemData(self.fmt.count() - 1, FORMATS[key][0],
+                                 Qt.ItemDataRole.ToolTipRole)
+        self.fmt.setAccessibleName("File format")
+        self.fmt.activated.connect(
+            lambda: self.settings.set("format", self.fmt.currentData()))
         self.out_path = ElidedLabel()
         self.out_change = QPushButton("Change…")
         self.out_change.clicked.connect(self.choose_output_dir)
@@ -157,10 +178,13 @@ class MainWindow(QMainWindow):
         else:
             self.out_open.setIcon(ic)
         self.out_open.setToolTip("Open this folder")
+        self.out_open.setAccessibleName("Open the output folder")
         self.out_open.clicked.connect(self.open_output_dir)
         out_row.addWidget(out_label)
-        out_row.addWidget(self.out_open)
+        out_row.addWidget(self.fmt)
+        out_row.addWidget(QLabel("in"))
         out_row.addWidget(self.out_path, 1)
+        out_row.addWidget(self.out_open)
         out_row.addWidget(self.out_change)
         root.addLayout(out_row)
 
@@ -173,11 +197,10 @@ class MainWindow(QMainWindow):
         if not gear.isNull():
             self.settings_btn.setIcon(gear)
         self.settings_btn.clicked.connect(self.open_settings)
-        self.clear_btn = QPushButton("Clear Finished")
-        self.clear_btn.clicked.connect(self.clear_finished)
-        self.clear_btn.hide()
+        self.agent_label = small(secondary(QLabel()), 0.88)
+        self.agent_label.hide()
         foot.addWidget(self.hw_label, 1)
-        foot.addWidget(self.clear_btn)
+        foot.addWidget(self.agent_label)
         foot.addWidget(self.settings_btn)
         root.addLayout(foot)
 
@@ -232,7 +255,7 @@ class MainWindow(QMainWindow):
     def _load_settings(self):
         self.quality.setValue(self.settings.get("quality"))
         self._quality_changed(self.quality.value())
-        self._refresh_vocals()
+        self._refresh_parts()
         self._refresh_output_label()
 
     # ------------------------------------------------------------ helpers
@@ -252,20 +275,45 @@ class MainWindow(QMainWindow):
             self.out_path.setToolTip(str(path))
             self.out_open.setEnabled(True)
 
-    def _refresh_vocals(self):
-        on = self.settings.get("remove_vocals")
-        self.no_vocals.blockSignals(True)
-        self.no_vocals.setChecked(on)
-        self.no_vocals.blockSignals(False)
-        rest = "the guitar and the vocals taken out" if on else "everything else"
-        self.empty_hint.setText(
-            "Your songs are split into two files: the <b>guitar on its own</b> and a "
-            f"<b>backing track</b> with {rest}. Everything runs on this computer, "
-            "and nothing is uploaded.")
+    def _refresh_parts(self):
+        info = models.CATALOG.get(self.settings.get("model"))
+        self.parts.set_four_part_model(info is not None and not info.has_guitar)
+        self.parts.set_value(self.settings.saved_parts(), self.settings.left_out())
+        self.fmt.setCurrentIndex(max(0, self.fmt.findData(self.settings.get("format"))))
 
-    def _vocals_changed(self, on: bool):
-        self.settings.set("remove_vocals", on)
-        self._refresh_vocals()
+    def _parts_changed(self):
+        self.settings.set_parts(*self.parts.value())
+
+    def _tint_update_bar(self):
+        pal = self.palette()
+        pal.setColor(QPalette.ColorRole.Window,
+                     mix_color(pal.color(QPalette.ColorRole.Window),
+                               pal.color(QPalette.ColorRole.Accent), 0.18))
+        self.update_bar.setPalette(pal)
+
+    # -------------------------------------------------------- agent access
+    def apply_api_setting(self) -> str | None:
+        """Start or stop agent access to match the setting. Returns what went wrong."""
+        from ..api.service import ServiceError
+        error = None
+        if self.settings.get("api_enabled"):
+            try:
+                self.api.start()
+            except ServiceError as exc:
+                error = str(exc)
+        else:
+            self.api.stop()
+        self._agent_error = error
+        self._agent_busy(False)
+        return error
+
+    def _agent_busy(self, busy: bool):
+        text = ("Agent access failed" if self._agent_error else
+                "Working for an agent…" if busy else "Agent access on")
+        self.agent_label.setText(text)
+        self.agent_label.setToolTip(self._agent_error or "Your agents can send songs to this "
+                                    "computer. Change this under Settings, Agents.")
+        self.agent_label.setVisible(self.api.server is not None or bool(self._agent_error))
 
     def _quality_changed(self, v: int):
         self.settings.set("quality", v)
@@ -292,12 +340,17 @@ class MainWindow(QMainWindow):
     def _update_title(self):
         active = sum(1 for r in self.rows.values() if r.state in ("waiting", "running"))
         self.setWindowTitle(APP_NAME if not active else f"{APP_NAME} · {active} left")
-        self.clear_btn.setVisible(any(r.state in ("done", "failed", "cancelled")
-                                      for r in self.rows.values()))
+        total = len(self.rows)
+        self.queue_title.setText("Songs" if not active or total == 1
+                                 else f"Songs · {total - active} of {total} finished")
+        self.cancel_btn.setVisible(active > 0)
+        self.cancel_all_act.setEnabled(active > 0)
+        self.clear_btn.setVisible(active < total)
 
     def _show_queue(self):
         has = bool(self.rows)
         self.scroll.setVisible(has)
+        self.queue_bar.setVisible(has)
         self.empty_hint.setVisible(not has)
         self.drop.set_compact(has)
 
@@ -328,14 +381,19 @@ class MainWindow(QMainWindow):
         if files:
             self.add_files([Path(f) for f in files], vocals_only=True)
 
-    def add_files(self, paths: list[Path], vocals_only: bool = False) -> list[int]:
+    def add_files(self, paths: list[Path], vocals_only: bool = False,
+                  at: int | None = None) -> list[int]:
+        """Queue songs. ``at``: position in the list, for one that is tried again."""
         ids = []
         for p in paths:
             # A backing track saved earlier has no guitar left to take out, so the
             # useful thing to do with it is to take out the vocals.
             only = vocals_only or is_backing_track(p)
             job_id = self.runner.submit(p, self.settings.job_config(p, only))
-            row = JobRow(job_id, p, only)
+            makes = "Backing Track" + NO_VOCALS if only else describe_outputs(
+                self.settings.saved_parts(), self.settings.left_out())
+            row = JobRow(job_id, p, only, makes=makes)
+            row.set_waiting()
             row.cancel_requested.connect(self._cancel_job)
             row.open_player_requested.connect(self._open_player_for)
             row.export_again_requested.connect(self._retry_job)
@@ -344,21 +402,21 @@ class MainWindow(QMainWindow):
             if self.hardware is None:
                 row.set_waiting("Getting ready…")
             self.rows[job_id] = row
-            self.queue_layout.insertWidget(self.queue_layout.count() - 1, row)
+            self.queue_layout.insertWidget(self.queue_layout.count() - 1 if at is None else at,
+                                           row)
             ids.append(job_id)
         if ids:
             self._show_queue()
             self._update_title()
-            QTimer.singleShot(50, lambda: self.scroll.ensureWidgetVisible(
-                self.rows[max(self.rows)]))
+            QTimer.singleShot(50, lambda: (row := self.rows.get(ids[-1]))
+                              and self.scroll.ensureWidgetVisible(row))
         return ids
 
     def _open_player_for(self, job_id: int):
         row = self.rows.get(job_id)
         if row and row.result:
             title = row.src.stem.rsplit(" - ", 1)[0] if row.vocals_only else row.src.stem
-            self.open_player([("", p) for p in (row.result.guitar, row.result.backing) if p],
-                             title)
+            self.open_player([("", p) for p in row.result.play], title)
 
     def open_player(self, tracks: list[tuple[str, Path]], title: str):
         from .player import PlayerWindow
@@ -405,11 +463,18 @@ class MainWindow(QMainWindow):
             self._swap_backing(win, backing, other)
 
     def _swap_backing(self, win, old: Path, new: Path):
-        position = win.player.position
+        seconds = win.player.position / win.player.samplerate
+        volume = win.master.value()
+        lanes = [(h.vol.value(), h.mute.isChecked(), h.solo.isChecked()) for h in win.headers]
         swapped = self.open_player([("", new if t.path == old else t.path)
                                     for t in win.tracks if t.path], win.title)
         if swapped:
-            swapped.player.seek(position)
+            swapped._seek(int(seconds * swapped.player.samplerate))
+            swapped.master.setValue(volume)
+            for h, (vol, mute, solo) in zip(swapped.headers, lanes):
+                h.vol.setValue(vol)
+                h.mute.setChecked(mute)
+                h.solo.setChecked(solo)
 
     def _vocals_player(self, job_id: int):
         """The still-open player that asked for this job, if any."""
@@ -440,9 +505,10 @@ class MainWindow(QMainWindow):
         if not row:
             return
         src, vocals_only = row.src, row.vocals_only
+        at = self.queue_layout.indexOf(row)
         self.queue_layout.removeWidget(row)
         row.deleteLater()
-        self.add_files([src], vocals_only)
+        self.add_files([src], vocals_only, at)
 
     def _remove_row(self, job_id: int):
         row = self.rows.pop(job_id, None)
@@ -458,7 +524,8 @@ class MainWindow(QMainWindow):
                 self._remove_row(job_id)
 
     def cancel_all(self):
-        for job_id, row in self.rows.items():
+        # Last first, so nothing starts just to be stopped again.
+        for job_id, row in reversed(list(self.rows.items())):
             if row.state in ("waiting", "running"):
                 self._cancel_job(job_id)
 
@@ -477,22 +544,26 @@ class MainWindow(QMainWindow):
 
     def open_settings(self):
         from .settings_dialog import SettingsDialog
-        dlg = SettingsDialog(self.settings, self.hardware, self)
+        dlg = SettingsDialog(self.settings, self.hardware, self, window=self)
         dlg.exec()
         self._refresh_output_label()
-        self._refresh_vocals()
+        self._refresh_parts()
         self._quality_changed(self.quality.value())
         if self.runner.separator is not None and dlg.models_deleted:
             self.runner.separator.unload()
 
     def about(self):
-        import torch
+        from importlib.metadata import PackageNotFoundError, version
+        try:  # reading the version doesn't make the window wait for PyTorch to load
+            torch_version = version("torch").split("+")[0]
+        except PackageNotFoundError:
+            torch_version = ""
         QMessageBox.about(
             self, f"About {APP_NAME}",
             f"<h3>{APP_NAME} {__version__}</h3>"
-            "<p>Make guitar backing tracks from any song, entirely on your computer.</p>"
+            "<p>Take songs apart and make backing tracks, entirely on your computer.</p>"
             "<p>Separation by <a href='https://github.com/adefossez/demucs'>Demucs</a> "
-            f"(Meta AI, MIT licence). PyTorch {torch.__version__.split('+')[0]}, "
+            f"(Meta AI, MIT licence). PyTorch {torch_version}, "
             "Qt for Python.</p>")
 
     # --------------------------------------------------------------- updates
@@ -547,8 +618,13 @@ class MainWindow(QMainWindow):
             b.setEnabled(True)
 
     def _update_failed(self, msg: str, automatic: bool):
+        if not self.update_now.isEnabled():  # the download failed: let them try again
+            self.update_text.setText(f"<b>Guitar Remover {self._release.version}</b> couldn't "
+                                     "be downloaded.")
+            self.update_now.setEnabled(True)
+            self.update_later.setEnabled(True)
         if not automatic:
-            QMessageBox.warning(self, "Couldn't check for updates", msg)
+            QMessageBox.warning(self, "Couldn't update", msg)
 
     def _update_later(self):
         if self._release:
@@ -616,6 +692,11 @@ class MainWindow(QMainWindow):
             self.hw_label.setText(self.hw_label.text() +
                                   f"\nThe separation model{size} downloads the first time you use it.")
 
+    def _on_broken(self, message: str, details: str):
+        self.hw_label.setText(message)
+        self.hw_label.setToolTip(details[-2000:])
+        print(details, file=sys.stderr)
+
     def _on_started(self, job_id: int):
         self.started_at[job_id] = time.monotonic()
         if row := self.rows.get(job_id):
@@ -650,7 +731,7 @@ class MainWindow(QMainWindow):
             self._open_player_for(job_id)
         if self.settings.get("reveal_when_done") and queue_empty:
             from .widgets import reveal_in_file_manager
-            reveal_in_file_manager(result.backing)
+            reveal_in_file_manager(result.files[0])
         QApplication.alert(self)  # bounce the Dock icon / flash the taskbar
         self._quality_changed(self.quality.value())  # refresh learned estimate
 
@@ -671,7 +752,7 @@ class MainWindow(QMainWindow):
 
     # ------------------------------------------------------ drag and drop
     def dragEnterEvent(self, e):
-        if e.mimeData().hasUrls() and audio_files(e.mimeData().urls()):
+        if e.mimeData().hasUrls() and may_have_audio(e.mimeData().urls()):
             e.acceptProposedAction()
             self.drop.set_drag_active(True)
         else:
@@ -691,8 +772,8 @@ class MainWindow(QMainWindow):
             self.add_files(files)
 
     def changeEvent(self, e):
-        if e.type() in (QEvent.Type.PaletteChange, QEvent.Type.ApplicationPaletteChange):
-            self.update()
+        if e.type() == QEvent.Type.PaletteChange and hasattr(self, "update_bar"):
+            self._tint_update_bar()
         super().changeEvent(e)
 
     def closeEvent(self, e):
@@ -706,6 +787,8 @@ class MainWindow(QMainWindow):
             if ans != QMessageBox.StandardButton.Yes:
                 e.ignore()
                 return
+        self.hide()  # stopping can take a few seconds: don't sit there frozen
+        self.api.stop()
         self.runner.stop()
         if self._pending_update:  # downloaded earlier: swap it in once we've quit
             from .. import updater

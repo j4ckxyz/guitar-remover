@@ -73,9 +73,14 @@ src/guitar_remover/
   updater.py     GitHub release check, download + SHA-256 verify, helper-script swap
   audio_io.py    decode/encode through bundled FFmpeg (imageio-ffmpeg)
   settings.py    QSettings with typed DEFAULTS
-  runner.py      QThread job queue (torch is imported here, off the UI thread)
+  output_index.py  which song owns which output folder ("Song (2)" for a namesake)
+  worklock.py    one separation at a time, across processes (app and `api serve`)
+  runner.py      QThread job queue (torch is imported here, off the UI thread), shared by
+                 the window's songs and agents' jobs
+  api/           agent access, off by default: config (limits, private files), tokens,
+                 jobs, server (HTTP), openapi, service (start/stop), cli
   app.py         entry point, platform styling, --selftest, --export-icon
-  ui/            main_window, player, transcription, settings_dialog, widgets, icon
+  ui/            main_window, player, transcription, settings_dialog, agents_tab, widgets, icon
 tools/           check_version.py (release gate)
 packaging/       PyInstaller spec, build scripts, Linux desktop entry
 install.sh / install.ps1   one-command installers (release download, else uv source install)
@@ -99,6 +104,9 @@ packaging/build_macos.sh                                  # or build_linux.sh / 
 - Development machines may have only 8 GB of RAM. Keep test runs sequential, use the
   Fastest quality preset, and never run several separations in parallel.
 - Don't play audio out loud in tests. Set the player's master volume to 0 (as `ui_smoke.py` does).
+- `tests/fakes.py` has a pretend engine and `test_player.py` a pretend sound card: most
+  tests need no model, network or sound. `tests/api_smoke.py` runs agent access with the
+  real model over loopback, and stops it again.
 - Test songs, downloaded models (`.models-cache/`) and build output are git-ignored. Never
   commit audio files, model weights or personal file paths.
 
@@ -133,6 +141,12 @@ packaging/build_macos.sh                                  # or build_linux.sh / 
   the vocals come out, the result is saved next to it as `… (no vocals)`, and no other
   file is rewritten. Saved loops and tempo are keyed by the guitar file's content, so
   never rewrite a guitar track the user already has.
+- Agent access (`api/`, guide in `docs/agent-api.md`): it binds to 127.0.0.1 and nothing
+  else, and that must not become a setting. Check the token before reading a body, answer
+  the same for "not yours" and "doesn't exist", never let a request's text become a path,
+  and never log tokens or song names. Uploads are decoded with `untrusted=True`. New limits
+  and error codes go in the guide (a test compares them). Never run `tailscale serve` or
+  `funnel` from the app or a test.
 - Updater: release asset names and `SHA256SUMS.txt` are what `updater.py` looks for; keep
   them in sync with the release workflow. Test swaps locally by serving a fake release
   JSON and pointing `GR_UPDATE_API` at it (never test against real users' installs).

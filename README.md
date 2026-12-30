@@ -10,7 +10,8 @@
 </p>
 
 Drop in a song and Guitar Remover gives you two files: **the guitar on its own** and a
-**backing track** with everything else. A built-in practice player shows both as
+**backing track** with everything else. Or pick any of the six parts it can hear: guitar,
+vocals, drums, bass, piano and other. A built-in practice player shows both as
 waveforms with bar lines, so you can mute the guitar, loop a tricky section, add a
 count-in, change the key and play along. It can also write out the guitar part as tab and
 MIDI. Nothing is uploaded, and after a one-off 55 MB model download it works offline.
@@ -115,13 +116,15 @@ If it doesn't start, or there's no sound, install two small system libraries:
 
 1. **Drop songs** (or whole folders) onto the window, or click to choose files. MP3, WAV,
    FLAC, M4A, AAC, OGG, Opus, AIFF, WMA and the audio from video files all work.
-2. Choose **Faster ↔ Better** on the slider. The caption tells you how long a typical song
+2. Choose **What to make**: which parts to save on their own, and which to leave out of the
+   backing track. The menu has the usual choices ready, such as **Bass and backing track**,
+   **Vocals and instrumental** or **All six parts**. More parts take no longer, because
+   they're all found in the same pass.
+3. Choose **Faster ↔ Better** on the slider. The caption tells you how long a typical song
    takes on *your* computer, and the estimate improves as the app learns your machine's speed.
-3. Tick **Remove the vocals too** if you want to sing as well as play. The backing track
-   is then one file with both the guitar and the vocals taken out, leaving the rest of
-   the band. It takes no longer, because the vocals are found in the same pass.
 4. Files are saved to `Downloads/Guitar Remover/<Song>/`. Click **Change…** to choose
-   another folder.
+   another folder, and pick the file format next to it. WAV and FLAC lose nothing. All of
+   a song's files have the same length and start together.
 5. When a song is ready, the **player** opens (you can turn this off in Settings).
 
 **Songs you have already split** don't need splitting again to lose their vocals. Open
@@ -157,6 +160,7 @@ waveforms.
 - **Export Mix…** saves exactly what you hear (volumes, mutes, solos, and the selection if
   there is one) as WAV, FLAC or MP3. For example, you can keep 20% of the original guitar as
   a guide while you learn.
+  The overall volume is only for listening and isn't part of the export.
 - **File → Open Tracks in Player…** opens any audio files (up to six) side by side.
 
 | Key | Action |
@@ -166,6 +170,10 @@ waveforms.
 | Home / End | Start (or loop start) / end |
 | L | Loop the selection on or off |
 | C | Count-in on or off |
+| 1 to 9 | Mute a track |
+| ⌘/Ctrl + 1 to 9 | Solo a track |
+| ⌘/Ctrl + S | Save the selection as a loop |
+| ⌘/Ctrl + E | Export the mix |
 | + / − / 0 | Zoom in / out / show the whole song |
 
 ### Guitar to Tab
@@ -212,24 +220,61 @@ Open with **⌘,** (macOS) or **Ctrl+,** (Windows and Linux).
 - **General**:
   - where to save, and whether each song gets its own folder
   - file format: WAV 16-bit, 24-bit or 32-bit float, FLAC, or MP3
-  - whether to remove the vocals too (the same choice as the tick box on the main window)
+  - sample rate: the model's 44.1 kHz, or the song's own
   - what happens when a song is done, and how updates are installed
 - **Performance**: a **Lighter ↔ Faster** slider, a GPU switch, and how much space
   remembered songs can use. This tab also shows exactly how the app will use your hardware.
 - **Advanced**, for experimenting (the defaults are right for almost everyone):
   - which model to use: the built-in list, any Demucs model on the
     [Hugging Face hub](https://huggingface.co/adefossez), or a local model folder
-  - which part to remove
   - custom shifts, window overlap and window length
   - how the backing track is made, and how clipping is handled
-  - saving every separated part (drums, bass, vocals, piano, other)
   - device and thread overrides, and where models are stored
+- **Agents**: let your own scripts and AI agents use this computer (see below)
 
 The interface follows your system's light or dark mode and accent colour, and uses each
 platform's native look and icons: SF Symbols on macOS, Fluent icons with the Windows 11
 style on Windows, and your icon theme on Linux. Windows 10 and Linux use Qt's Fusion style,
 which also follows dark mode. Settings are stored natively: a plist on macOS, the registry
 on Windows, and `~/.config` on Linux.
+
+## Which quality to choose
+
+**Balanced** is right for most songs. What the steps change, measured on a 2012 quad-core
+CPU with a 14-second test signal (not music, so take it as a guide to time and to how much
+the results differ, not to how they sound):
+
+| Setting | Time | Difference from High |
+|---|---|---|
+| Fastest | 10.0 s | −27.9 dB |
+| Fast | 14.6 s | −27.9 dB |
+| Balanced | 14.3 to 15.7 s | −29.0 to −30.0 dB |
+| High | 28.6 s | |
+
+Two runs of Balanced differ from each other by about as much (−28.3 dB), because it shifts the
+song by a random moment. So the steps are close, and High and Best mostly average that away.
+
+The model matters more, and no setting changes its limits. Demucs' own notes call the guitar
+of `htdemucs_6s` okay, and say its piano has a lot of bleeding and artefacts. For the cleanest
+vocals, drums or bass, and no guitar, **htdemucs_ft** can be chosen in Settings → Advanced: it
+scores a little better in Demucs' tests and takes about four times as long.
+
+## Agent access
+
+Your own scripts and AI agents can send a song to this computer, wait for it and collect the
+parts. It is off by default, needs a token for each agent, has limits so it can't be
+flooded, and only listens on this computer. Tailscale can share it privately with your
+other devices.
+
+```sh
+guitar-remover api setup --save ~/gr-token
+guitar-remover api serve
+curl -K ~/gr-curl -X POST -T song.flac "http://127.0.0.1:8766/v1/jobs?parts=all"
+```
+
+Or switch it on under Settings → Agents. [The guide](docs/agent-api.md) covers setup, curl
+examples, sharing over Tailscale, every endpoint and limit, and what it does and doesn't
+protect against.
 
 ## How it uses your hardware
 
@@ -337,6 +382,7 @@ To check a build without opening the window, run
 uv pip install pytest
 TEST_SONG=song.mp3 .venv/bin/python -m pytest tests   # engine, cache, mixer, tempo, tab
 .venv/bin/python tests/run_headless.py SONG [0-4]     # one separation, with a memory watchdog
+MODELS_DIR=folder .venv/bin/python tests/api_smoke.py # agent access end to end, on loopback
 .venv/bin/python tests/ui_smoke.py SONG OUT [light|dark]  # drives the real UI, saves screenshots
 .venv/bin/python tests/player_smoke.py GUITAR BACKING OUT [light|dark]  # practice tools
 ```
@@ -358,9 +404,12 @@ src/guitar_remover/
   data/          the Basic Pitch model and its licence
   audio_io.py    reading and writing audio through a bundled FFmpeg
   settings.py    settings (plist / registry / ~/.config)
-  runner.py      background job queue
+  output_index.py  keeps songs with the same name apart
+  worklock.py    one separation at a time, even with two copies running
+  runner.py      background job queue, shared by the app and agents
+  api/           agent access: tokens, limits, jobs, HTTP server, command line
   app.py         entry point, platform styling, --selftest
-  ui/            main window, player, tab window, settings, widgets, icon
+  ui/            main window, player, tab window, settings, agents tab, widgets, icon
 packaging/       PyInstaller spec, build scripts, Linux desktop entry
 tools/           check_version.py, the release version gate
 install.sh       one-command installer for macOS and Linux

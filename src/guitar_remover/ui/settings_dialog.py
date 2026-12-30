@@ -6,10 +6,10 @@ import threading
 from pathlib import Path
 
 from PySide6.QtCore import Qt, QThread, Signal
-from PySide6.QtWidgets import (QButtonGroup, QCheckBox, QComboBox, QDialog, QDialogButtonBox,
+from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QDialogButtonBox,
                                QDoubleSpinBox, QFileDialog, QFormLayout, QGroupBox, QHBoxLayout,
                                QLabel, QLineEdit, QMessageBox, QProgressBar, QPushButton,
-                               QRadioButton, QScrollArea, QSpinBox, QTabWidget, QVBoxLayout,
+                               QScrollArea, QSpinBox, QTabWidget, QVBoxLayout,
                                QWidget)
 
 from .. import models
@@ -52,8 +52,9 @@ def _hint(text: str) -> QLabel:
 
 
 class SettingsDialog(QDialog):
-    def __init__(self, settings: Settings, hardware, parent=None):
+    def __init__(self, settings: Settings, hardware, parent=None, window=None):
         super().__init__(parent)
+        self.window_ = window  # the main window, which runs agent access
         self.s = settings
         self.hw = hardware
         self.models_deleted = False
@@ -65,6 +66,10 @@ class SettingsDialog(QDialog):
         tabs = QTabWidget()
         tabs.addTab(self._general_tab(), "General")
         tabs.addTab(self._performance_tab(), "Performance")
+        if window is not None:
+            from .agents_tab import AgentsTab
+            self.agents = AgentsTab(settings, window)
+            tabs.addTab(self.agents, "Agents")
         tabs.addTab(self._advanced_tab(), "Advanced")
 
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
@@ -115,19 +120,12 @@ class SettingsDialog(QDialog):
             lambda: self.s.set("format", self.fmt.currentData()))
         form.addRow("File format:", self.fmt)
 
-        # What to remove
-        self.keep_vocals = QRadioButton("Remove the guitar only")
-        self.no_vocals = QRadioButton("Remove the guitar and the vocals")
-        grp = QButtonGroup(w)
-        grp.addButton(self.keep_vocals)
-        grp.addButton(self.no_vocals)
-        self.no_vocals.toggled.connect(lambda v: self.s.set("remove_vocals", v))
-        box = QVBoxLayout()
-        box.setSpacing(4)
-        box.addWidget(self.keep_vocals)
-        box.addWidget(self.no_vocals)
-        box.addWidget(_hint("Removing vocals too gives you an instrumental to play and sing along with."))
-        form.addRow("Backing track:", box)
+        self.rate = QComboBox()
+        self.rate.addItem("44.1 kHz (what the model works at)", False)
+        self.rate.addItem("Same as the original song", True)
+        self.rate.currentIndexChanged.connect(
+            lambda: self.s.set("match_rate", self.rate.currentData()))
+        form.addRow("Sample rate:", self.rate)
 
         self.open_player = QCheckBox("Open the player when a song is ready")
         self.open_player.toggled.connect(lambda v: self.s.set("open_player_when_done", v))
@@ -227,14 +225,6 @@ class SettingsDialog(QDialog):
         mf.addRow("", self.custom_row)
         self.model_desc = _hint("")
         mf.addRow("", self.model_desc)
-        self.stem = QComboBox()
-        for label, key in [("Automatic (guitar, or 'other' for 4-stem models)", "auto"),
-                           ("Guitar", "guitar"), ("Other", "other"), ("Piano", "piano"),
-                           ("Vocals", "vocals"), ("Bass", "bass"), ("Drums", "drums")]:
-            self.stem.addItem(label, key)
-        self.stem.currentIndexChanged.connect(
-            lambda: self.s.set("target_stem", self.stem.currentData()))
-        mf.addRow("Part to remove:", self.stem)
         dl_row = QHBoxLayout()
         self.dl_status = small(secondary(QLabel()), 0.9)
         self.dl_bar = QProgressBar()
@@ -285,20 +275,17 @@ class SettingsDialog(QDialog):
         of.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.AllNonFixedFieldsGrow)
         self.method = QComboBox()
         self.method.addItem("Mix of the other separated parts (cleanest)", "stems")
-        self.method.addItem("Original minus guitar (nothing else is lost)", "residual")
+        self.method.addItem("Original minus the parts left out (nothing else is lost)", "residual")
         self.method.currentIndexChanged.connect(
             lambda: self.s.set("backing_method", self.method.currentData()))
         of.addRow("Backing track:", self.method)
         self.clip = QComboBox()
-        self.clip.addItem("Lower both tracks equally (keeps them in sync)", "shared_gain")
+        self.clip.addItem("Lower every file equally (so they still add up)", "shared_gain")
         self.clip.addItem("Clip loud peaks", "clamp")
         self.clip.addItem("Do nothing", "none")
         self.clip.currentIndexChanged.connect(
             lambda: self.s.set("clip_mode", self.clip.currentData()))
         of.addRow("Avoid clipping:", self.clip)
-        self.stems = QCheckBox("Also save every separated part (drums, bass, vocals…)")
-        self.stems.toggled.connect(lambda v: self.s.set("export_stems", v))
-        of.addRow("", self.stems)
         self.tags = QCheckBox("Copy title and artist tags from the original")
         self.tags.toggled.connect(lambda v: self.s.set("keep_tags", v))
         of.addRow("", self.tags)
@@ -345,10 +332,10 @@ class SettingsDialog(QDialog):
     # ------------------------------------------------------------ loading
     def _load(self):
         s = self.s
-        widgets = [self.next_to, self.per_song, self.fmt, self.keep_vocals, self.no_vocals,
-                   self.reveal, self.open_player, self.power.slider, self.use_gpu, self.model, self.stem,
+        widgets = [self.next_to, self.per_song, self.fmt, self.rate,
+                   self.reveal, self.open_player, self.power.slider, self.use_gpu, self.model,
                    self.custom_quality, self.shifts, self.overlap, self.segment, self.method,
-                   self.clip, self.stems, self.tags, self.device, self.threads,
+                   self.clip, self.tags, self.device, self.threads,
                    self.cache_size, self.update_mode]
         for wd in widgets:
             wd.blockSignals(True)
@@ -357,7 +344,7 @@ class SettingsDialog(QDialog):
         self.out_edit.setEnabled(not s.get("save_next_to_original"))
         self.per_song.setChecked(s.get("folder_per_song"))
         self._select(self.fmt, s.get("format"))
-        (self.no_vocals if s.get("remove_vocals") else self.keep_vocals).setChecked(True)
+        self._select(self.rate, s.get("match_rate"))
         self.reveal.setChecked(s.get("reveal_when_done"))
         self.open_player.setChecked(s.get("open_player_when_done"))
         self.power.setValue(s.get("power"))
@@ -369,18 +356,18 @@ class SettingsDialog(QDialog):
         else:
             self._select(self.model, CUSTOM)
             self.custom_model.setText(ref)
-        self._select(self.stem, s.get("target_stem"))
         self.custom_quality.setChecked(s.get("custom_quality"))
         self.shifts.setValue(s.get("shifts"))
         self.overlap.setValue(s.get("overlap"))
         self.segment.setValue(s.get("segment"))
         self._select(self.method, s.get("backing_method"))
         self._select(self.clip, s.get("clip_mode"))
-        self.stems.setChecked(s.get("export_stems"))
         self.tags.setChecked(s.get("keep_tags"))
         self._select(self.device, s.get("device"))
         self.threads.setValue(s.get("threads"))
         self.models_dir.setText(str(s.models_dir))
+        if self.cache_size.findData(s.get("cache_gb")) < 0:  # set by hand: don't lose it
+            self.cache_size.addItem(f"{s.get('cache_gb')} GB", s.get("cache_gb"))
         self._select(self.cache_size, s.get("cache_gb"))
         self._select(self.update_mode, s.get("update_mode"))
         for wd in widgets:
@@ -449,7 +436,7 @@ class SettingsDialog(QDialog):
             self.model_desc.setText(
                 "Any Demucs model on the Hugging Face hub (e.g. "
                 "<i>adefossez/htdemucs_6s</i>), or a folder with Demucs .th and .yaml "
-                "files. 'Part to remove' should match one of its stems.")
+                "files. Parts it doesn't have are skipped.")
         self._refresh_dl()
 
     def _custom_model_changed(self):
@@ -562,6 +549,10 @@ class SettingsDialog(QDialog):
         if ans == QMessageBox.StandardButton.Yes:
             self.s.reset()
             self._load()
+            if self.window_ is not None:
+                self.window_.quality.setValue(self.s.get("quality"))
+                self.agents.refresh()
+                self.window_.apply_api_setting()
 
     def done(self, r):
         if self._dl is not None:
